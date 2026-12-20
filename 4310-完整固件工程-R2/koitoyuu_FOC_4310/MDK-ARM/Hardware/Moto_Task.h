@@ -1,0 +1,58 @@
+#ifndef __MOTO_TASK_H_
+#define __MOTO_TASK_H_
+
+/**** 头文件 ****/
+#include "Moto.h"
+
+
+/**** 对外接口（供 vofa_cmd / Moto.c 调用）****/
+void Moto_Handler(void);                /* 20 kHz 任务调度（ADC 中断里调） */
+
+void Moto_Current_Offset_Calib(void);   /* 电流零点校准 */
+void Moto_Calib_Restart(void);          /* 重新做一次零点校准（会把累加器清零） */
+
+void Moto_Open_Loop(void);              /* 开环运行（V/F） */
+void Moto_OpenLoop_Reset(void);         /* 开环状态复位 */
+
+void Moto_Current_Loop(void);           /* 电流环（力矩模式） */
+void Moto_Current_Reset(void);          /* 清积分 + 清目标斜坡（进模式/停机时调） */
+void Moto_Current_ClearInteg(void);     /* 只清积分（换 PI 参数时调，目标保持不动） */
+void Moto_Current_SetIqRef(float iq_a); /* 顶住 Iq 斜坡内部状态（无感切入前预置） */
+
+/* 无感切入/切出（手动 0x67 和自动切换共用同一套动作） */
+uint8_t Moto_SL_Engage(void);
+void    Moto_SL_Disengage(void);
+
+
+/**** 模块间接口（按功能拆分后，这几个函数被兄弟模块调用，外部不要直接用）****/
+void    Moto_Speed_PI(float spd_ref);   /* moto_speed.c：位置环 / 无感环复用 */
+void    Moto_Speed_Loop(void);          /* moto_speed.c */
+void    Moto_Position_Reset(void);    /* 清轨迹速度和位置分频相位 */
+void    Moto_Position_Loop(void);       /* moto_pos.c    */
+void    Moto_IF_Loop(void);             /* moto_openloop.c：无感环切入前复用 */
+void    Moto_OpenLoop_Stage(float w_target, float dw_step);  /* moto_openloop.c：电流环的 IF 分支要用 */
+void    Moto_OpenLoop_Angle(float Ts);                       /* moto_openloop.c */
+void    Moto_SL_Speed_Loop(void);       /* moto_sl.c     */
+uint8_t Moto_SL_AutoSwitch(void);       /* moto_sl.c     */
+
+extern uint8_t g_spd_div;               /* 速度外环分频计数（三个外环共用） */
+
+
+/**** 全局状态（定义在 Moto_Task.c）****/
+/* 0x67 切入无感时的"相位对齐量"（rad, 电角）。 */
+extern float g_sl_align_off;
+
+/* 0x67 切换后的"静默期"计数器（拍，20 kHz）。 */
+extern uint16_t g_sl_settle;
+
+/* 无感速度环的【目标斜坡当前值】（rpm）。
+ * 0x64 改的是 spd_target_rpm（终值），速度环实际跟的是这个斜坡值，
+ * 按 SL_SPD_SLEW_RPM_S（200 rpm/s）爬过去。 */
+extern float g_sl_spd_ref;
+
+/* 无感自动切换的诊断值（组5 ch11 显示）：
+ * −1 = 没使能或模式不对 ；0 = 判据不满足 ；1~3999 = 正在计确认拍数 */
+extern float g_sl_auto_dbg;
+
+
+#endif // __MOTO_TASK_H_

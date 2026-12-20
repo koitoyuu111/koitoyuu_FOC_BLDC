@@ -1,0 +1,53 @@
+name: Build Windows x64 (koitoyuu 4310)
+
+on:
+  push:
+    branches: ["main", "master"]
+  workflow_dispatch:
+
+jobs:
+  build-windows:
+    name: Build FluxScope 4310 (Windows x64)
+    runs-on: windows-latest
+    steps:
+      - name: Checkout repository
+        uses: actions/checkout@v4
+
+      - name: Setup Node.js
+        uses: actions/setup-node@v4
+        with:
+          node-version: "20"
+
+      - name: Install Rust stable (MSVC x64)
+        uses: dtolnay/rust-toolchain@stable
+        with:
+          targets: x86_64-pc-windows-msvc
+
+      - name: Rust dependency cache
+        uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: "src-tauri -> target"
+
+      - name: Install Tauri CLI
+        run: npm install --no-audit --no-fund
+
+      - name: Build Windows Standalone Binary & NSIS Installer
+        run: npx tauri build --ci --bundles nsis
+
+      - name: Stage Portable EXE & Installer
+        shell: pwsh
+        run: |
+          New-Item -ItemType Directory -Force -Path dist-win | Out-Null
+          Copy-Item "src-tauri/target/release/FluxScope.exe" "dist-win/FluxScope_4310.exe" -Force
+          $setup = Get-ChildItem "src-tauri/target/release/bundle/nsis/*-setup.exe" -ErrorAction SilentlyContinue | Select-Object -First 1
+          if ($setup) {
+            Copy-Item $setup.FullName "dist-win/FluxScope_4310_setup.exe" -Force
+          }
+          Get-ChildItem dist-win
+
+      - name: Upload Windows Artifact
+        uses: actions/upload-artifact@v4
+        with:
+          name: FluxScope-4310-Windows-x64
+          path: dist-win/*
+          retention-days: 30

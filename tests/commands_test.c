@@ -1,0 +1,242 @@
+/* Production decoder, VOFA_Poll, dispatcher and calibration with fake peripherals. */
+#include <stdint.h>
+#include <assert.h>
+#include <stdio.h>
+#include <math.h>
+#include <string.h>
+#define __IO volatile
+static unsigned mask_state;
+static unsigned locks;
+#define __get_PRIMASK() mask_state
+#define __disable_irq() (locks++, mask_state = 1)
+#define __set_PRIMASK(x) (mask_state = (x))
+typedef enum { HAL_OK, HAL_ERROR } HAL_StatusTypeDef;
+static uint32_t ticks;
+uint32_t HAL_GetTick(void) { return ticks; }
+static struct {uint32_t JDR2;} fake_adc;
+#define ADC1 (&fake_adc)
+#include "vofa.c"
+#define TUNE_SIM
+#include "vofa_cmd.c"
+#include "Calib.c"
+
+static uint8_t healthy = 1, offset_ready = 1;
+static unsigned clears, saves, erases, engagements;
+static char reply[152];
+volatile uint32_t g_adc_sequences;
+volatile uint8_t g_init_step;
+uint8_t Stspin_ErrorStep, Stspin_Powmng, Stspin_AfterStatus;
+uint32_t Moto_HardwareFlags(void) { return 4095u; }
+static Comm_RxByteFn receive;
+struct Moto_Param M0_Param;
+Enc_Data_t g_enc;
+volatile uint8_t g_stop_reason;
+uint8_t g_enc_dir_lock, Stspin_LiveStatus;
+float g_sl_spd_ref, g_smo_pll_kp, g_smo_pll_ki;
+float g_sl_align_off;
+uint16_t g_sl_settle;
+void CommUsb_Init(void) {}
+void CommUsb_SetRxHandler(Comm_RxByteFn fn) { receive = fn; }
+void CommUsb_Poll(void) {}
+uint8_t CommUsb_Tx(const uint8_t *p, uint16_t n)
+{
+    assert(n < sizeof(reply) && !mask_state);
+    memcpy(reply, p, n);
+    reply[n] = 0;
+    return 1;
+}
+void Moto_Set_State(enum Moto_State x) { M0_Param.State = x; }
+void Moto_Set_Mode(enum Moto_Mode x)
+{
+    Moto_Set_State(moto_Stop);
+    M0_Param.Mode = x;
+    if (x == Speed_Mode || x == Position_Mode) M0_Param.cur_ang_src = CUR_ANG_ENC;
+}
+uint8_t Moto_CurrentOffsetReady(void) { return offset_ready; }
+uint8_t Moto_ConfirmStopped(void) { return M0_Param.State == moto_Stop; }
+void Moto_Current_Reset(void) {}
+void Moto_Current_ClearInteg(void) {}
+void Moto_Current_SetBandwidth(float hz) {}
+void Moto_OpenLoop_Reset(void) {}
+void Moto_Calib_Restart(void) { Moto_Set_State(moto_Calib); }
+void Moto_Identify_Abort(void) {}
+void Moto_Identify_Start(void) { Moto_Set_Mode(Identify_Mode); Moto_Set_State(moto_Start); }
+uint8_t Moto_SL_Engage(void) { engagements++; return 1; }
+void SMO_Reset(void) {}
+void Cog_Abort(void) {}
+void Cog_StartAuto(uint8_t spin) {}
+uint8_t Cog_AutoBusy(void) { return 0; }
+uint8_t Cog_Erase(void) { assert(Moto_ConfirmStopped()); erases++; return 1; }
+uint8_t Calib_Save(void) { assert(Moto_ConfirmStopped()); saves++; return 1; }
+uint8_t Calib_Erase(void) { assert(Moto_ConfirmStopped()); erases++; return 1; }
+uint8_t Enc_IsHealthy(void) { return healthy; }
+void Enc_SetEnabled(uint8_t en) { healthy = en; }
+float Enc_MechRadDir(float dir) { return 0.25f; }
+static float lpf=500;
+void Enc_SetLpfFc(float hz) {lpf=hz;}
+float Enc_GetLpfFc(void){return lpf;}
+void SMO_SetParams(float rs,float ls){}
+float _my_sinf(float x) { return sinf(x); }
+float _my_cosf(float x) { return cosf(x); }
+HAL_StatusTypeDef Stspin_ClearFault(void)
+{
+    assert(Moto_ConfirmStopped() && !mask_state);
+    clears++;
+    return HAL_OK;
+}
+HAL_StatusTypeDef Stspin_ReadReg(uint8_t reg, uint8_t *v) { *v = 0; return HAL_OK; }
+
+static void feed(uint8_t cmd, float val, int first, int end, Comm_RxByteFn fn)
+{
+    uint8_t bytes[7] = {0xff, 0xfe, cmd};
+    memcpy(bytes+3, &val, 4);
+    for (int i = first; i < end; ++i) fn(bytes[i]);
+}
+static void push(uint8_t cmd, float val) { feed(cmd, val, 0, 7, receive); }
+static void cmd(uint8_t id, float v) { push(id, v); VOFA_Poll(); assert(!mask_state); }
+static void expect(uint8_t id, float v)
+{
+    uint8_t got; float f;
+    assert(Vofa_ProtoTakeCmd(&got, &f) && got == id && f == v);
+}
+int main(void)
+{
+    VOFA_Init();
+    assert(receive);
+    VOFA_Poll();
+    assert(locks == 0);
+    for (int split = 0; split < 7; ++split)
+    {
+        push(0x15, 100);
+        feed(0x15, 200, 0, split, receive);
+        expect(0x15, 100);
+        assert(!Vofa_ProtoTakeCmd(NULL,NULL));
+        feed(0x15, 200, split, 7, receive);
+        expect(0x15, 200);
+    }
+    feed(0x15, -21, 0, 4, receive);
+    feed(0x20, 1, 0, 7, Vofa_ProtoRxUartByte);
+    feed(0x15, -21, 4, 7, receive);
+    expect(0x20, 1);
+    expect(0x15, -21);
+    for (int i = 0; i < 128; i++) push(0x15, i), expect(0x15, i);
+    push(0x56, INFINITY); push(0x21, NAN);
+    assert(!Vofa_ProtoTakeCmd(NULL,NULL));
+    for (int i = 0; i < VOFA_QUEUE_CAPACITY+1; i++) push(0x01, 0);
+    assert(Vofa_ProtoStopPending() == CMD_STOP && g_vofa_proto.overflow == 1);
+    push(CMD_EMERGENCY, NAN); push(CMD_STOP, 0); push(CMD_START, 0);
+    assert(Vofa_ProtoStopPending() == CMD_EMERGENCY);
+    VOFA_Poll();
+    assert(!Vofa_ProtoTakeCmd(NULL,NULL) && !clears);
+    cmd(0x04, 0); cmd(0x01, 0); cmd(0x54, 0); cmd(0x5d, 0);
+    assert(M0_Param.State == moto_Stop && !Calib_AutoBusy());
+    cmd(0x03, 0);
+    cmd(0x50, 1); cmd(0x39, 1);
+    assert(!saves && !erases);
+    cmd(0x04, 0); push(0x08, 0); push(0x01, 0);
+    VOFA_Poll(); VOFA_Poll();
+    assert(M0_Param.State == moto_Stop && M0_Param.Mode == IDLE_Mode);
+    cmd(0x56, 0.1f); cmd(0x50, 1);
+    assert(saves == 1);
+    cmd(0x66, 0); cmd(0x01, 0);
+    M0_Param.cur_ang_src = CUR_ANG_SMO;
+    cmd(0x02, 0);
+    assert(Moto_ConfirmStopped() && M0_Param.cur_ang_src == CUR_ANG_OL);
+    cmd(0x07, 0);
+    assert(M0_Param.cur_ang_src == CUR_ANG_ENC);
+    push(0x08, 0); push(0x01, 0);
+    VOFA_Poll(); assert(M0_Param.Mode == Speed_Mode && M0_Param.State == moto_Stop);
+    VOFA_Poll(); assert(M0_Param.State == moto_Start);
+    g_stop_reason = 0u;
+    g_adc_sequences = 0xffffffffu;
+    fake_adc.JDR2 = 1418;
+    cmd(0x6f, 999999);
+    assert(!strcmp(reply, "\n@4310,999999,3,2,4095,0,0,0,0,0,0,4294967295,0,1418\n"));
+    cmd(0x6e, 999999); assert(!strcmp(reply, "\n@4310,999999,3,2\n"));
+    cmd(0x61, 1); cmd(0x67, 0); assert(!clears && !engagements);
+    cmd(0x05, 0); assert(M0_Param.State == moto_Start);
+    cmd(0x39, 1); assert(erases == 1 && Moto_ConfirmStopped());
+    cmd(0x61, 1); assert(clears == 1);
+    cmd(0x6e, 1); assert(!strcmp(reply, "\n@4310,1,3,0\n"));
+    cmd(0x6e, 0.5f); assert(!strcmp(reply, "\n@4310,1,3,0\n"));
+    cmd(0x07, 0); cmd(0x20, 2); cmd(0x21, -2);
+    assert(M0_Param.Id_tgt == CUR_TGT_MAX_A && M0_Param.Iq_tgt == -CUR_TGT_MAX_A);
+    healthy = 0; cmd(0x01, 0); assert(Moto_ConfirmStopped());
+    healthy = 1; offset_ready = 0; cmd(0x01, 0); assert(Moto_ConfirmStopped());
+    offset_ready = 1; cmd(0x01, 0); assert(M0_Param.State == moto_Start);
+    push(0x15, 250); push(0x02, 0); push(0x01, 0); VOFA_Poll(); VOFA_Poll();
+    assert(Moto_ConfirmStopped() && clears == 1);
+    /* A START split across a STOP barrier must not re-arm the drive. */
+    for (int i = 1; i < 7; ++i) {
+        push(0x02, 0);
+        feed(0x01, 0, 0, i, receive);
+        VOFA_Poll();
+        feed(0x01, 0, i, 7, receive);
+        VOFA_Poll();
+        assert(Moto_ConfirmStopped());
+    }
+    /* Never discard a split emergency just because a stop is pending. */
+    push(0x02, 0);
+    feed(0xff, 0, 0, 5, receive);
+    VOFA_Poll();
+    feed(0xff, 0, 5, 7, receive);
+    VOFA_Poll();
+    cmd(0x01, 0);
+    assert(Moto_ConfirmStopped() && g_stop_reason == 2);
+    cmd(0x03, 0);
+    cmd(0x05, 0); cmd(0x01, 0); assert(M0_Param.State == moto_Calib);
+    cmd(0x02, 0); g_enc_dir_lock = 1;
+    cmd(0x54, 0); assert(Calib_AutoBusy());
+    cmd(0x5f, 1); assert(!g_enc_dir_lock);
+    ticks += 350; Calib_AutoPoll(); Calib_AutoPoll();
+    assert(M0_Param.State == moto_Start);
+    g_enc.losses++; Calib_AutoPoll();
+    assert(!Calib_AutoBusy() && Moto_ConfirmStopped() && g_enc_dir_lock);
+    {
+        float v[TUNE_TOTAL]={0};
+        uint32_t tag;
+        /* Exercise the real 7-byte parser, including staged writes and flash failures. */
+#define RW(i,key,lo,hi,flag) v[i]=(float)(lo);
+#define RO(i,key)
+#include "tune.def"
+#undef RW
+#undef RO
+        v[0]=5;v[1]=0.25f;v[2]=0.001f;v[10]=480;v[24]=24;
+        Tune_Apply(v);
+        cmd(0x70,128);
+        assert(!strncmp(reply,"\n@4310,1,254,0,30000,",21));
+        puts(reply);
+        tag=Tune_Tag(v);
+        cmd(0x71,(float)tag);
+        assert(tune_tx==1);
+        cmd(0x8a,500);assert(M0_Param.pos_kp==480);
+        v[10]=500;
+        cmd(0x72,(float)Tune_Tag(v));
+        assert(!tune_code && M0_Param.pos_kp==500 && !tune_slot);
+        tag=Tune_Tag(v);
+        cmd(0x74,(float)(tag^0x4310a5));assert(!tune_slot);
+        cmd(0x73,(float)tag);cmd(0x74,(float)(tag^0x4310a5));
+        assert(tune_slot==61 && tune_seq==1 && Tune_Check(Tune_Page(61)));
+        cmd(0x73,(float)tag);cmd(0x74,(float)(tag^0x4310a5));
+        assert(tune_seq==1);
+        cmd(0x71,(float)tag);cmd(0x8a,8000);
+        cmd(0x72,(float)Tune_Tag(tune_stage));
+        assert(tune_code==3 && M0_Param.pos_kp==500);
+        cmd(0x71,(float)tag);cmd(0x8a,600);ticks+=3100;
+        cmd(0x72,(float)Tune_Tag(tune_stage));
+        assert(M0_Param.pos_kp==500 && !tune_tx);
+        M0_Param.State=moto_Start;cmd(0x73,(float)tag);assert(tune_code==1 && !tune_tx);
+        cmd(2,0);cmd(0x59,650);Tune_Read(v);tag=Tune_Tag(v);
+        tune_fail=1;cmd(0x73,(float)tag);cmd(0x74,(float)(tag^0x4310a5));
+        assert(tune_code==4 && !Tune_Check(Tune_Page(62)));
+        Tune_Load();assert(M0_Param.pos_kp==500 && tune_slot==61);
+        tune_fail=0;cmd(0x59,650);
+        cmd(0x73,(float)tag);cmd(0x74,(float)(tag^0x4310a5));
+        assert(tune_slot==62 && tune_seq==2);
+        M0_Param.pos_kp=100;Tune_Load();assert(M0_Param.pos_kp==650);
+        tune_sim[1].crc^=1;Tune_Load();assert(M0_Param.pos_kp==500);
+        puts("PASS RAM staging, range, stop, expiry, durable slots, interrupted flash, CRC fallback");
+    }
+    puts("PASS: protocol, split frames, overflow, stop priority, command gates, query, calibration");
+    return 0;
+}

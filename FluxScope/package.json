@@ -1,0 +1,19 @@
+{
+  "name": "fluxscope",
+  "version": "3.0.0",
+  "description": "FluxScope — High-Performance Motor Control Oscilloscope & Static Post-Analysis Workbench with Native AI/MCP Integration",
+  "author": "ChengJia <ccdccd999@163.com>",
+  "license": "MIT",
+  "repository": {
+    "type": "git",
+    "url": "https://github.com/ChengJiaAI/FluxScope.git"
+  },
+  "scripts": {
+    "tauri": "tauri",
+    "build": "tauri build"
+  },
+  "devDependencies": {
+    "@tauri-apps/cli": "^2.12.4"
+  },
+  "private": false
+}

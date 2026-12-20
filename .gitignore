@@ -1,0 +1,36 @@
+# Keil MDK-ARM build outputs & user settings
+**/MDK-ARM/koitoyuu_FOC_4310/
+**/MDK-ARM/4310_Bootloader/
+**/DebugConfig/
+**/RTE/
+*.uvguix.*
+*.scvd
+*.o
+*.d
+*.crf
+*.axf
+*.htm
+*.lnp
+*.map
+*.lst
+*.dep
+*.build_log.htm
+*.iex
+*.hex
+*.bin
+JLinkLog.txt
+JLinkSettings.ini
+
+# Rust / Tauri / Node / Python build outputs
+FluxScope/src-tauri/target/
+FluxScope/node_modules/
+__pycache__/
+*.py[cod]
+
+# Local workspace & editor settings
+.claude/
+.vscode/
+.idea/
+.DS_Store
+Thumbs.db
+*.log

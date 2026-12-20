@@ -1,0 +1,760 @@
+#include "vofa.h"
+
+#include "Moto.h"               /* M0_Param / Moto_Set_State / Moto_Set_Mode */
+#include "Moto_Task.h"          /* Moto_Calib_Restart / Moto_OpenLoop_Reset */
+#include "Calib.h"              /* 校准存取 / 一键标定 */
+#include "SMO.h"                /* 0x62 SMO 电感在线设置 */
+#include "Stspin32G4.h"         /* 0x60 读 STATUS / 0x61 停机后显式清故障 */
+
+#include <math.h>               /* fabsf */
+
+/* ============================================================================
+ *  下行命令派发（业务层）
+ *
+ *  只做"命令号 → 动作"的映射，不关心命令从串口还是 USB 来、怎么解析的。
+ *  在 main 主循环里由 VOFA_Poll() 调用，不在中断里做业务。
+ * ==========================================================================*/
+/* 中止所有后台自动流程（切模式 / 停止 / 急停前调用，防止后台状态机稍后抢回控制权自启动） */
+static void Vofa_AbortBgTasks(void)
+{
+    Moto_Set_State(moto_Stop);
+    Calib_AutoAbort();
+    Cog_Abort();
+    Moto_Identify_Abort();
+}
+
+/* 主循环独占。急停后须显式选择空闲，才能重新选模式并启动。 */
+static uint8_t s_estop;
+#include "tune.inc"
+
+static void Vofa_Stop(uint8_t reason)
+{
+    g_stop_reason = reason;
+    Vofa_AbortBgTasks();
+    M0_Param.if_target_rpm = 0.0f;
+    M0_Param.ol_w = 0.0f;
+    M0_Param.Id_tgt = M0_Param.Iq_tgt = 0.0f;
+    M0_Param.spd_target_rpm = M0_Param.spd_integ = 0.0f;
+    M0_Param.pos_err = 0.0f;
+    /* 重启无感环必须从强拖重新捕获，不能沿用已清零的观测角。 */
+    if (M0_Param.Mode == SL_Speed_Mode || M0_Param.Mode == IF_Mode)
+    {
+        M0_Param.cur_ang_src = CUR_ANG_OL;
+        g_sl_align_off = 0.0f;
+        g_sl_settle = 0u;
+        g_sl_spd_ref = 0.0f;
+        Moto_OpenLoop_Reset();
+    }
+    SMO_Reset();
+}
+
+/* 仅在收到带序号的查询时插入一行，不改变 12 通道波形。 */
+static void Vofa_Status(float v, uint8_t detail)
+{
+#if COMM_EN_USB
+    /* 上限 7 + 13*(10+1) 字节，不在中断内做除法、格式化或 USB 传输。 */
+    uint8_t msg[152] = "\n@4310,";
+    uint8_t n = 7u, i, count = detail ? 13u : 3u;
+    uint32_t fields[13], mask;
+    if (!(v >= 1.0f && v <= 999999.0f)) { return; }
+    fields[0] = (uint32_t)v;
+    if ((float)fields[0] != v) { return; }
+
+    mask = __get_PRIMASK();
+    __disable_irq();
+    fields[1] = (uint8_t)M0_Param.Mode;
+    fields[2] = (uint8_t)M0_Param.State;
+    if (detail)
+    {
+        fields[3] = Moto_HardwareFlags() | (s_estop ? 4096u : 0u);
+        fields[4] = g_init_step;
+        fields[5] = Stspin_ErrorStep;
+        fields[6] = Stspin_Powmng;
+        fields[7] = Stspin_AfterStatus;
+        fields[8] = g_stop_reason;
+        fields[9] = M0_Param.vofa_grp;
+        fields[10] = g_adc_sequences;
+        fields[11] = HAL_GetTick();
+        fields[12] = ADC_Get_VBUS();
+    }
+    __set_PRIMASK(mask);
+    for (i = 0u; i < count; ++i)
+    {
+        uint32_t div = 1000000000u;
+        if (i != 0u) { msg[n++] = ','; }
+        while (div > 1u && div > fields[i]) { div /= 10u; }
+        for (; div != 0u; div /= 10u)
+        {
+            msg[n++] = (uint8_t)('0' + fields[i] / div);
+            fields[i] %= div;
+        }
+    }
+    msg[n++] = '\n';
+    (void)CommUsb_Tx(msg, n);
+#else
+    (void)v;
+    (void)detail;
+#endif
+}
+
+void Vofa_CmdDispatch(uint8_t cmd_id, float v)
+{
+    if (Tune_Dispatch(cmd_id, v)) { return; }
+    if (cmd_id == CMD_STATUS_QUERY || cmd_id == CMD_HW_QUERY)
+    {
+        Vofa_Status(v, (uint8_t)(cmd_id == CMD_HW_QUERY));
+        return;
+    }
+    if (cmd_id == CMD_STOP || cmd_id == CMD_EMERGENCY)
+    {
+        if (cmd_id == CMD_EMERGENCY) { s_estop = 1u; }
+        Vofa_Stop(s_estop ? 2u : 1u);
+        return;
+    }
+    if (s_estop && cmd_id != CMD_IDLE && cmd_id != CMD_STSPIN_STAT &&
+        cmd_id != CMD_VOFA_GRP && cmd_id != CMD_CLEAR_FAULT)
+    {
+        return;
+    }
+
+    /* 校准期间只接受停止、状态和显示操作。 */
+    if (M0_Param.State == moto_Calib && cmd_id != CMD_VOFA_GRP &&
+        cmd_id != CMD_STSPIN_STAT && cmd_id != CMD_IDLE)
+    {
+        return;
+    }
+    if (cmd_id == CMD_CALIB || cmd_id == CMD_COG_CAL ||
+        cmd_id == CMD_CALIB_AUTO || cmd_id == CMD_IDENTIFY)
+    {
+        if (M0_Param.State != moto_Stop || Cog_AutoBusy() || Calib_AutoBusy())
+        {
+            VOFA_CalibResult = 5u;
+            return;
+        }
+        if (cmd_id != CMD_CALIB && (!Moto_CurrentOffsetReady() || !Enc_IsHealthy()))
+        {
+            VOFA_CalibResult = 4u;
+            return;
+        }
+    }
+    switch (cmd_id)
+    {
+        /**** ---------- 状态控制（不带参数）---------- ****/
+        case CMD_START:                             /* 0x01 启动 */
+            {
+                uint8_t need_enc = (uint8_t)(M0_Param.Mode == Speed_Mode ||
+                    M0_Param.Mode == Position_Mode ||
+                    (M0_Param.Mode == Current_Mode && M0_Param.cur_ang_src == CUR_ANG_ENC));
+                if (M0_Param.State != moto_Stop || M0_Param.Mode == IDLE_Mode ||
+                    M0_Param.Mode == Identify_Mode || !Moto_CurrentOffsetReady() ||
+                    Calib_AutoBusy() || Cog_AutoBusy())
+                {
+                    VOFA_CalibResult = 5u;
+                    break;
+                }
+                if (need_enc && !Enc_IsHealthy())
+                {
+                    VOFA_CalibResult = 4u;
+                    break;
+                }
+                if (need_enc && !M0_Param.calib_ok)
+                {
+                    VOFA_CalibResult = 3u;
+                    break;
+                }
+
+                /* 先锚定目标角，再置 moto_Start，避免 20 kHz ISR 在启动首拍读到旧位置猛拉 */
+                if (M0_Param.Mode == Speed_Mode)
+                {
+                    M0_Param.ang_tgt = Enc_MechRadDir(M0_Param.enc_dir);
+                }
+                if (M0_Param.Mode == Position_Mode)
+                {
+                    M0_Param.pos_ref = Enc_MechRadDir(M0_Param.enc_dir);
+                }
+                Moto_Set_State(moto_Start);
+            }
+            break;
+
+        case CMD_IDLE:                              /* 0x03 切空闲 */
+            Vofa_AbortBgTasks();
+            Moto_Set_Mode(IDLE_Mode);
+            s_estop = 0u;
+            break;
+
+        case CMD_OPENLOOP:                          /* 0x04 切开环模式 */
+            Vofa_AbortBgTasks();
+            Moto_Set_Mode(Openloop_Mode);
+            Moto_OpenLoop_Reset();      /* 切开环 = 从 ALIGN 重新开始 */
+            break;
+
+        case CMD_CALIB:                             /* 0x05 重新零点校准（25 ms）*/
+            g_stop_reason = 6u;   /* 0x05 校准完成后会自动停 */
+            Moto_Calib_Restart();
+            break;
+
+        case CMD_OL_RESET:                          /* 0x06 复位开环流程 */
+            Moto_OpenLoop_Reset();
+            break;
+
+        case CMD_CURRENT:                           /* 0x07 切电流环模式 */
+            /* 硬拦截：没有有效校准就不许进电流环。 */
+            if (M0_Param.calib_ok == 0u)
+            {
+                Vofa_Stop(4u);
+                Moto_Set_Mode(IDLE_Mode);
+                VOFA_CalibResult = 3u;              /* 3 = 被拒绝：没有校准数据 */
+                break;                              /* 不切模式、不启动 */
+            }
+
+            Vofa_AbortBgTasks();
+            Moto_Current_Reset();                   /* 清积分 + 清目标斜坡 */
+
+            if (M0_Param.Mode == SL_Speed_Mode || M0_Param.Mode == IF_Mode ||
+                M0_Param.cur_ang_src == CUR_ANG_SMO)
+            {
+                M0_Param.cur_ang_src = CUR_ANG_ENC;
+            }
+            if (M0_Param.cur_ang_src == CUR_ANG_OL)
+            {
+                /* I/F 模式：角度是自己积分的，必须从 ALIGN 重新开始 */
+                Moto_OpenLoop_Reset();
+            }
+
+            /* 目标先清 0 —— 免得上一轮残留的 Id_tgt/Iq_tgt 一进模式就冲出去。
+             * 要用的时候再发 0x20 / 0x21 慢慢加上去。 */
+            M0_Param.Id_tgt = 0.0f;
+            M0_Param.Iq_tgt = 0.0f;
+
+            Moto_Set_Mode(Current_Mode);
+            break;
+
+        /**** ---------- 开环参数（带 float）---------- ****/
+        case CMD_OL_FREQ:                           /* 0x10 目标电频率 Hz（负 = 反转）*/
+            M0_Param.ol_f_e_hz = _myClamp(v, -500.0f, 500.0f);
+            break;
+
+        case CMD_OL_ACCEL:                          /* 0x11 升频斜率 Hz/s */
+            M0_Param.ol_accel_hz_s = _myClamp(v, 0.1f, 200.0f);
+            break;
+
+        case CMD_OL_ALIGN_I:                        /* 0x12 对齐电流 A */
+            if (M0_Param.Mode == IF_Mode || M0_Param.Mode == SL_Speed_Mode)
+                M0_Param.if_align = _myClamp(v, 0.0f, 0.5f);
+            else M0_Param.ol_align_i_a = _myClamp(v, 0.0f, 1.0f);
+            break;
+
+        case CMD_OL_BOOST_V:                        /* 0x13 V/F 低频补偿电压 V */
+            M0_Param.ol_boost_v = _myClamp(v, 0.0f, 4.0f);
+            break;
+
+        case CMD_OL_KVF:                            /* 0x14 V/F 斜率 V/Hz */
+            M0_Param.ol_kvf = _myClamp(v, 0.0f, 0.5f);
+            break;
+
+        case CMD_OL_RPM:
+            /* 速度模式下 0x15 = 闭环目标转速（Iq_tgt 复用为速度指令） */
+            if (M0_Param.Mode == Speed_Mode)
+            {
+                /*钳位 ±500 → ±1500。
+                 * 4310 空载能到 1000+，500 的钳位会让人以为"上不去"。 */
+                M0_Param.spd_target_rpm = _myClamp(v, -1500.0f, 1500.0f);
+                g_sl_spd_ref = g_enc.rpm * M0_Param.enc_dir;   /* 斜坡从当前转速起 */
+                break;
+            }
+            /*I/F / 无感速度环下 0x15 也当"目标转速"用 ——
+             * 否则这条命令在这两个模式里被后面每拍的目标覆盖，静默失效，
+             * 用户只能去记 0x64。语义和 0x64 完全一样。 */
+            if ((M0_Param.Mode == IF_Mode) || (M0_Param.Mode == SL_Speed_Mode))
+            {
+                /*关键修复：原来这里【只写 if_target_rpm】，
+                 * 而 SMO 闭环的速度环跟的是 spd_target_rpm —— 那个只在 0x67
+                 * 里设过一次，所以进闭环以后 0x15 改了根本没反应，
+                 * 表现为"Iq 一直是 0.02 A、转速上不去"（目标没变）。
+                 * 0x64 在 11-02 已经修过同样的问题，0x15 漏了。 */
+                M0_Param.if_target_rpm = _myClamp(v, -1500.0f, 1500.0f);
+
+                if (M0_Param.cur_ang_src == CUR_ANG_SMO)
+                {
+                    M0_Param.spd_target_rpm = _myClamp(v, -1500.0f, 1500.0f);
+                }
+                break;
+            }                            /* 0x15 目标转速 rpm（负 = 反转） */
+            /* 直接给转速，内部换算成电频率：  f_e = rpm × 极对数 / 60
+             * （14 对极：42.86 rpm ↔ 10 Hz、454 rpm ↔ 106 Hz）
+             * 负值就是反转 —— 磁场角度自己往反方向积分，V/f 电压整体取负。 */
+            M0_Param.ol_f_e_hz = _myClamp(v * M0_Param.Pole / 60.0f, -500.0f, 500.0f);
+            break;
+
+        /**** ---------- 电流目标（给电流环预留）---------- ****/
+        case CMD_ID_TGT:                            /* 0x20 Id 目标 A */
+            M0_Param.Id_tgt = _myClamp(v, -CUR_TGT_MAX_A, CUR_TGT_MAX_A);
+            break;
+
+        case CMD_IQ_TGT:                            /* 0x21 Iq 目标 A */
+            M0_Param.Iq_tgt = _myClamp(v, -CUR_TGT_MAX_A, CUR_TGT_MAX_A);
+            break;
+
+        case CMD_SPD_MODE:                          /* 0x08 切速度环模式（统一走 Moto_Set_Mode：切模式必失能） */
+            if (M0_Param.calib_ok == 0u)
+            {
+                Vofa_Stop(4u);
+                Moto_Set_Mode(IDLE_Mode);
+                VOFA_CalibResult = 3u;
+                break;
+            }
+            Vofa_AbortBgTasks();
+            M0_Param.spd_target_rpm = 0.0f;         /* 清残留转速目标，防 0x01 使能后自启动 */
+            Moto_Set_Mode(Speed_Mode);              /* 强制失能 + 清外环 + 归位 CUR_ANG_ENC + 钉 ang_tgt */
+            Moto_Current_Reset();                   /* 清电流环积分/斜坡 */
+            M0_Param.spd_en = 1u;
+            break;
+
+        case CMD_SPD_EN:                            /* 0x32 力矩/速度外环切换 */
+            M0_Param.spd_en = (v >= 0.5f) ? 1u : 0u;
+            M0_Param.spd_integ = 0.0f;              /* 切换清速度积分 */
+            break;
+
+        case CMD_SPD_KP:                            /* 0x46 速度环 P：A/rpm */
+            M0_Param.spd_kp = _myClamp(v, 0.0f, 1.0f);
+            break;
+
+        case CMD_SPD_KI:                            /* 0x47 速度环 I：A/(rpm·s) */
+            M0_Param.spd_ki = _myClamp(v, 0.0f, 5.0f);
+            M0_Param.spd_integ = 0.0f;
+            break;
+
+        case CMD_CUR_KP:                            /* 0x40 电流环 Kp V/A */
+            /* ⚠ 不建议硬调这个 —— Kp 和 Ki 都是"带宽"的函数，改一个另一个也得跟着动。
+             * 优先用 0x44（给带宽），让内部一次算好两个系数。
+             * 这里留着是为了"只想动一个"的场合（比如确认是不是 Kp 引起的振荡）。 */
+            M0_Param.cur_kp = _myClamp(v, 0.0f, 200.0f);
+            Moto_Current_ClearInteg();              /* 旧积分配新 Kp 会抖一下 */
+            break;
+
+        case CMD_CUR_KI:                            /* 0x41 电流环 Ki V/A（增量）*/
+            /* 存的是 Ki×Ts（默认 250 Hz 时 = 1571×5.35×50µs ≈ 0.42；
+             * 500 Hz 那组是 ≈ 0.84）。
+             * ⚠ 别按 16810 这种"每秒"的量纲发进来 —— 会被钳到 50。 */
+            M0_Param.cur_ki = _myClamp(v, 0.0f, 50.0f);
+            Moto_Current_ClearInteg();
+            break;
+
+        case CMD_CUR_ANG:                           /* 0x42 角度源 */
+            if (M0_Param.State != moto_Stop || Calib_AutoBusy() || Cog_AutoBusy() ||
+                (M0_Param.Mode != Current_Mode && M0_Param.Mode != IDLE_Mode)) { break; }
+            M0_Param.cur_ang_src = (v >= 0.5f) ? CUR_ANG_ENC : CUR_ANG_OL;
+            Moto_Current_Reset();                   /* 换角度源必须清积分 */
+            if (M0_Param.cur_ang_src == CUR_ANG_OL)
+            {
+                Moto_OpenLoop_Reset();              /* I/F 要从 ALIGN 重来 */
+            }
+            break;
+
+        case CMD_CUR_RESET:                         /* 0x43 只清电流环积分 */
+            /* 只清积分，**不动 Iq 目标** ——
+             * 这样调参时电流不会掉到 0，能直接看新参数下的跟随波形。
+             * （清目标和清积分是两件事：清目标是 Moto_Current_Reset，
+             * 那个只用在"进模式 / 停机"。）*/
+            Moto_Current_ClearInteg();
+            break;
+
+        case CMD_CUR_BW:                            /* 0x44 电流环带宽 Hz */
+            /* 推荐用这个调 —— 给一个带宽，内部按 Kp = 2π·fc·L、Ki = 2π·fc·R */
+            Moto_Current_SetBandwidth(v);
+            Moto_Current_ClearInteg();
+            break;
+
+        case CMD_ENC_EN:                            /* 0x30 编码器使能 */
+            if (M0_Param.State == moto_Stop && !Cog_AutoBusy() && !Calib_AutoBusy())
+            {
+                Enc_SetEnabled((v >= 0.5f) ? 1u : 0u);
+            }
+            break;
+
+        case CMD_VOFA_GRP:                          /* 0x31 切显示组：0~7 */
+        {
+            uint8_t g = (uint8_t)(_myClamp(v, 0.0f, (float)VOFA_GRP_COG) + 0.5f);
+            M0_Param.vofa_grp = g;
+            break;
+        }
+
+        case CMD_ENC_WIN:                           /* 0x33 转速低通截止频率 Hz */
+            if (v >= 1.0f) { Enc_SetLpfFc(v); }
+            break;
+
+        case CMD_ANG_KP:                            /* 0x34 角度环 P */
+            /* 加（仿 QDrive LowSpeedCtrl） */
+            if (v < 0.5f)
+            {
+                M0_Param.ang_en = 0u;
+                M0_Param.ang_kp = 0.0f;
+                M0_Param.ang_tgt = Enc_MechRadDir(M0_Param.enc_dir);
+            }
+            else
+            {
+                M0_Param.ang_kp = _myClamp(v, 1.0f, 5000.0f);
+                M0_Param.ang_en = 1u;
+            }
+            break;
+
+        case CMD_ANG_TH:                            /* 0x35 角度环启用阈值 rpm */
+            /* |用户目标转速| < 这个值 → 走角度环；否则纯速度环。
+             * 设大 → 更多转速段靠角度环（更准但响应慢）；
+             * 设小 → 只有极低速才用。
+             * 默认 30 rpm。发 0 等价于"一直用速度环"。 */
+            if (v < 1.0f)      { M0_Param.ang_rpm_th = 0.0f; }
+            else               { M0_Param.ang_rpm_th = _myClamp(v, 1.0f, 500.0f); }
+            break;
+
+        case CMD_ANG_LIM:                           /* 0x36 角度环输出转速上限 rpm */
+            /* 角度误差大时角度环想要很高转速去追，这个值把它按住，
+             * 防止"刚切进来/被卡住后松开"时猛冲。默认 300 rpm。 */
+            M0_Param.ang_spd_max = _myClamp(v, 5.0f, 2000.0f);
+            break;
+
+        case CMD_COG_EN:                            /* 0x37 齿槽前馈开关 */
+            /*加：位置索引的齿槽/摩擦前馈。
+             * 必须先用 0x38 标定出表，否则打开也没补偿（表无效时 Cog_Comp 返回 0）。
+             * 补偿值每秒都在被 COG_MAX_COMP_A(0.5A) 硬钳着，表坏了也不会飞车。
+             *齿槽功能恢复启用（11-23 曾整体停用，真凶已查明与此无关）。 */
+            M0_Param.cog_en = (v >= 0.5f) ? 1u : 0u;
+            break;
+
+        case CMD_COG_CAL:                           /* 0x38 一键测齿槽表（约 65 s：有感闭环 4 rpm 正反转各 2 圈，1024 点自动存 Flash） */
+            if (v >= 0.5f)
+            {
+                if ((M0_Param.calib_ok == 0u) || (!Enc_IsHealthy()))
+                {
+                    VOFA_CogState = 3u;             /* 3 = 没校准 / 编码器被关 */
+                }
+                else if (Cog_AutoBusy() != 0u)
+                {
+                    VOFA_CogState = 4u;             /* 4 = 齿槽标定已经在跑（重复按 0x38）*/
+                }
+                else if (Calib_AutoBusy() != 0u)
+                {
+                    VOFA_CogState = 5u;             /* 5 = 零点自动标定(0x54)还占着电机 */
+                }
+                else
+                {
+                    /* 有感闭环位置斜坡连续扫描（spin=1）：4 rpm 正反转各 2 圈，
+                     * 正反相加平均消摩擦留齿槽，1024 点线性插值查表。 */
+                    VOFA_CogState = 1u;
+                    Cog_StartAuto(1u);
+                }
+            }
+            break;
+
+        case CMD_COG_ERASE:                         /* 0x39 擦齿槽表 */
+            if (v >= 0.5f)
+            {
+                Vofa_Stop(3u);
+                if (!M0_Param.calib_ok || !Cog_Erase())
+                {
+                    VOFA_CalibResult = 2u;
+                    break;
+                }
+                M0_Param.cog_en = 0u;
+                VOFA_CogState = 0u;
+                VOFA_CogAmp = 0.0f;
+                VOFA_CalibResult = 1u;
+            }
+            break;
+
+        case CMD_POS_TGT:                           /* 0x57 位置环目标角 rad */
+            /*重写：目标进 pos_tgt，斜坡由位置环自己做。
+             * · 单圈：目标卷到 [0,2π)，误差超 ±π 走最短路径。
+             * （inf−2π=inf 永远退不出，中断里死循环=全机冻结、数据断流）。
+             * 上位机目标值异常（累加溢出/公式出错/传错）直接丢弃本帧。
+             * 若当前不在位置模式，发 0x57 自动切入（兼容老操作习惯）。 */
+            /* 修正两个"发了没反应"的坑 */
+            if (!(v > -10000.0f && v < 10000.0f))   /* NaN / ±inf / 离谱值 拒收 */
+            {
+                break;
+            }
+            /* > 2π+0.01 的值 → 用户给的是度数（无灰区：所有超 2π 的都按度换算） */
+            if (fabsf(v) > (_2PI + 0.01f))
+            {
+                v = v * (_PI / 180.0f);
+            }
+            v = foc_wrap_2pi(v);
+
+            if (M0_Param.Mode != Position_Mode)
+            {
+                Vofa_AbortBgTasks();
+                /* 切换时先锚定当前位置，等停机清理结束再提交目标。 */
+                M0_Param.pos_ref = Enc_MechRadDir(M0_Param.enc_dir);
+                Moto_Set_Mode(Position_Mode);
+            }
+
+            M0_Param.pos_tgt = v;
+            break;
+
+        case CMD_POS_MODE:                          /* 0x09 切位置环模式（架构） */
+            Vofa_AbortBgTasks();
+            M0_Param.pos_ref = Enc_MechRadDir(M0_Param.enc_dir);
+            M0_Param.pos_tgt = M0_Param.pos_ref;
+            Moto_Set_Mode(Position_Mode);
+            break;
+
+        case CMD_POS_EN:                            /* 0x58 位置模式开关（1=进位置模式 0=回速度模式）*/
+            Vofa_AbortBgTasks();
+            if (v >= 0.5f)
+            {
+                M0_Param.pos_ref = Enc_MechRadDir(M0_Param.enc_dir);
+                M0_Param.pos_tgt = M0_Param.pos_ref;
+                Moto_Set_Mode(Position_Mode);
+            }
+            else
+            {
+                M0_Param.spd_target_rpm = 0.0f;
+                Moto_Set_Mode(Speed_Mode);
+                M0_Param.spd_en = 1u;               /* 同步打开速度外环，避免 0x01 后不工作 */
+            }
+            break;
+
+        case CMD_SMO_EN:                            /* 0x5B SMO 观测器开关（默认开）*/
+            if (M0_Param.State == moto_Start && M0_Param.cur_ang_src == CUR_ANG_SMO &&
+                v < 0.5f) { break; }
+            M0_Param.smo_en = (v >= 0.5f) ? 1u : 0u;
+            break;
+
+        case CMD_SET_DC:                            /* 0x5E 设置母线电压 V */
+            /* DC 用于 duty = 0.5 + U/DC 的换算——DC 与实际母线不符时，
+             * 输出电压全链路等比偏差（0x5D 辨识 Rs 偏大 1.52 倍的根源）。
+             * 万用表量电源输入端子的实际电压后用本命令设置。 */
+            if (v > 5.0f && v < 60.0f)
+            {
+                M0_Param.DC = v;
+            }
+            break;
+
+        case CMD_ENC_DIR:                           /* 0x5F 方向校准：+1 / −1 / 0=翻转 */
+            /* 新增（换驱动板 / 换电机线序后必备） */
+            if (M0_Param.State != moto_Stop || Calib_AutoBusy() || Cog_AutoBusy())
+            {
+                /* 不停机就拒绝，别让用户在跑的时候手抖按到 */
+                break;
+            }
+            if (v >= 1.5f)
+            {
+                g_enc_dir_lock = 0u;                /* 解锁，回到自动判定 */
+            }
+            else if (v >= 0.5f)
+            {
+                M0_Param.enc_dir = +1.0f;
+                g_enc_dir_lock   = 1u;
+            }
+            else if (v <= -0.5f)
+            {
+                M0_Param.enc_dir = -1.0f;
+                g_enc_dir_lock   = 1u;
+            }
+            else
+            {
+                M0_Param.enc_dir = (M0_Param.enc_dir > 0.0f) ? (-1.0f) : (+1.0f);
+                g_enc_dir_lock   = 1u;
+            }
+            break;
+
+        case CMD_STSPIN_STAT:                       /* 0x60 读驱动故障状态 */
+            /* 新增。 */
+            {
+                uint8_t st = 0u;
+                if (Stspin_ReadReg(STSPIN_REG_STATUS, &st) != HAL_OK)
+                {
+                    Stspin_LiveStatus = 0xFFu;       /* 0xFF = I2C 读失败（不是真实寄存器值）*/
+                }
+                else
+                {
+                    Stspin_LiveStatus = st;          /* 原始字节留一份给调试器 */
+                }
+
+                /* 本命令【不再写 VOFA_CalibResult】。 */
+
+                /* 本命令不再自动切显示组，避免把现场踢走 */
+            }
+            break;
+
+        case CMD_CLEAR_FAULT:
+            if (v == 1.0f && !Cog_AutoBusy() && !Calib_AutoBusy() &&
+                Moto_ConfirmStopped() && !Vofa_ProtoStopPending())
+            {
+                VOFA_CalibResult = (Stspin_ClearFault() == HAL_OK) ? 1u : 2u;
+            }
+            break;
+
+        case CMD_IDENTIFY:                          /* 0x5D 参数自整定触发（Rs/Ls）*/
+            Moto_Identify_Start();
+            break;
+
+        case CMD_IF_START:                          /* 0x63 I/F 强拖启动 */
+            Vofa_AbortBgTasks();
+            Moto_Current_Reset();
+            Moto_OpenLoop_Reset();                  /* ol_stage=OL_ALIGN、ol_t/ol_w/ol_theta=0 */
+            M0_Param.if_target_rpm = 0.0f;
+            M0_Param.cur_ang_src   = CUR_ANG_OL;
+            Moto_Set_Mode(IF_Mode);
+            break;
+
+        case CMD_IF_RPM:                            /* 0x64 目标转速 rpm（I/F 和无感通用）*/
+            /* 补上无感闭环的目标写入。 */
+            if (v > -1500.0f && v < 1500.0f)
+            {
+                M0_Param.if_target_rpm = v;
+
+                if (M0_Param.cur_ang_src == CUR_ANG_SMO)
+                {
+                    M0_Param.spd_target_rpm = v;    /* 闭环：改终值，斜坡负责平滑 */
+                }
+            }
+            break;
+
+        case CMD_SL_SPEED:                          /* 0x66 无感速度环 */
+            Vofa_AbortBgTasks();
+            Moto_Current_Reset();                   /* 同上：清残留积分 */
+            Moto_OpenLoop_Reset();                  /* 同上：从 ALIGN 起步 */
+            M0_Param.if_target_rpm = 0.0f;
+            M0_Param.cur_ang_src   = CUR_ANG_OL;
+            Moto_Set_Mode(SL_Speed_Mode);
+            break;
+
+        case CMD_SL_CLOSE:                          /* 0x67 切入 SMO 观测角闭环 */
+            /* 整套动作已抽到 Moto_Task.c 的 Moto_SL_Engage() */
+            if ((M0_Param.Mode != IF_Mode && M0_Param.Mode != SL_Speed_Mode) ||
+                Calib_AutoBusy() || Cog_AutoBusy() || Moto_SL_Engage() == 0u)
+            {
+                VOFA_CalibResult = 31u;
+            }
+            break;
+
+
+        case CMD_IF_STOP:                           /* 0x65 退出 I/F / 无感速度环 */
+            if ((M0_Param.Mode == IF_Mode) || (M0_Param.Mode == SL_Speed_Mode))
+            {
+                M0_Param.Id_tgt = 0.0f;
+                M0_Param.Iq_tgt = 0.0f;
+                /*出口要把入口写过的东西收回来 ——
+                 * 清目标转速、退出停机、并把角度源还给编码器。
+                 * 不收 cur_ang_src 的话，接着按 0x08 有感速度环会拿
+                 * 开环积分角当转子角跑（而且 ol_w 还挂在 I/F 转速上）。 */
+                M0_Param.if_target_rpm = 0.0f;
+                M0_Param.ol_w          = 0.0f;
+                M0_Param.cur_ang_src   = CUR_ANG_ENC;
+                /*无感闭环的速度目标也要收 —— 不收的话，
+                 * 退出后再按 0x08 进有感速度环会拿残留目标自启动。 */
+                M0_Param.spd_target_rpm = 0.0f;
+                M0_Param.spd_integ      = 0.0f;
+                Moto_Set_Mode(IDLE_Mode);
+                Moto_Set_State(moto_Stop);
+                SMO_Reset();                        /*退出闭环也清观测器 */
+            }
+            break;
+
+        case CMD_IF_IQ:                             /* 0x68 I/F 强拖 q 轴电流 A */
+            /* 新增：I/F 的 Iq 原来是写死 0.45 A，改不了。 */
+            if ((v >= 0.10f) && (v <= 1.20f))
+            {
+                M0_Param.if_iq = v;
+            }
+            break;
+
+        case CMD_IF_ACC:                            /* 0x69 I/F 升频斜率 rpm/s */
+            /* 新增：原来写死 20 rpm/s。 */
+            if ((v >= 1.0f) && (v <= 100.0f))
+            {
+                M0_Param.if_acc_rpm_s = v;
+            }
+            break;
+
+        case CMD_PLL_KP:                            /* 0x6A PLL 比例增益 Kp */
+            /* 新增：PLL 在线调参（原来只能改宏重编译）。 */
+            if ((v >= 1.0f) && (v <= 500.0f))
+            {
+                g_smo_pll_kp = v;
+            }
+            break;
+
+        case CMD_PLL_KI:                            /* 0x6B PLL 积分增益 Ki */
+            /* 范围 100~30000。提一档就看的 ch9(pll_err)：
+             * 噪声 < 0.1 V 还能加，> 0.3 V 就退回来。 */
+            if ((v >= 100.0f) && (v <= 30000.0f))
+            {
+                g_smo_pll_ki = v;
+            }
+            break;
+
+        case CMD_SL_AUTO:                           /* 0x6C 无感自动切换开关 */
+            /* 新增：高速自动切 SMO、低速自动退回 I/F。 */
+            M0_Param.sl_auto_en = (v > 0.5f) ? 1u : 0u;
+            break;
+
+        case CMD_VOFA_LINK:                         /* 0x6D 上行通道选择 */
+            /* 0 = 只用 USART1（默认，行为和以前完全一样） */
+            VOFA_SetLink((v > 1.5f) ? VOFA_LINK_BOTH
+                       : (v > 0.5f) ? VOFA_LINK_USB
+                                    : VOFA_LINK_UART);
+            break;
+
+        case CMD_SMO_ZERO:                          /* 0x5C SMO 零偏校准触发 */
+            /* 编码器闭环恒速（任意转速）下发：2s 内累计 (θ̂−wt) 均值 → smo_zero_off，
+             * 之后的 ch0/ch2 自动减掉这个固定差（来源=编码器零点残差）。 */
+            M0_Param.smo_cal_on  = 1u;
+            M0_Param.smo_cal_cnt = 0u;
+            M0_Param.smo_cal_sum = 0.0f;
+            break;
+
+        case CMD_POS_KP:                            /* 0x59 位置环 P (rpm/rad) */
+            M0_Param.pos_kp = _myClamp(v, 10.0f, 5000.0f);
+            break;
+
+        case CMD_POS_VMAX:                          /* 0x5A 位置环转速上限 rpm */
+            M0_Param.pos_vmax = _myClamp(v, 5.0f, 2000.0f);
+            break;
+
+        /* *** ---------- 校准（存 Flash）---------- *** */
+        case CMD_CALIB_SAVE:                        /* 0x50 保存校准 */
+            Vofa_Stop(3u);
+            if (M0_Param.calib_ok && Calib_Save())
+            {
+                VOFA_CalibResult  = 1u;
+            }
+            else
+            {
+                VOFA_CalibResult  = 2u;
+            }
+            break;
+
+        case CMD_CALIB_ERASE:                       /* 0x51 擦除校准 */
+            Vofa_Stop(3u);
+            if (Calib_Erase() != 0u)
+            {
+                M0_Param.calib_ok = 0u;             /* 擦掉了 → 变成"没校准" */
+                VOFA_CalibResult  = 1u;
+            }
+            else
+            {
+                VOFA_CalibResult  = 2u;
+            }
+            break;
+
+        case CMD_CALIB_AUTO:                        /* 0x54 一键全自动标定 */
+            /* 状态机在主循环里推进（Calib_AutoPoll），这里只负责启动。
+             * 之后 VOFA 校准组 ch7 会显示 11、12、... 一直到 1（成功）。 */
+            Calib_AutoStart();
+            break;
+
+        case CMD_SET_THETA_OFF:                     /* 0x56 直接设电角度零点 (rad) */
+            /* 开环标定把【负载角 δ】也算进去了（δ = atan(ωL/R)，随转速/摩擦漂移） */
+            if (M0_Param.State != moto_Stop || Calib_AutoBusy() || Cog_AutoBusy() ||
+                !(v >= -10000.0f && v <= 10000.0f)) { break; }
+            M0_Param.theta_off = foc_wrap_2pi(v);
+            M0_Param.calib_ok = 1u;  /* 用户明确提供零点，允许后续 0x50 保存 */
+            VOFA_CalibResult   = 1u;                /* 操作成功 */
+            break;
+
+        default:                                    /* 未知 ID：忽略，不动任何东西 */
+            break;
+    }
+}

@@ -1,0 +1,178 @@
+/* Shared by dashboard tiles and vertical scope panes. */
+.sc-chart {
+  width: 100%;
+  height: 100%;
+  flex: 1 1 0;
+  min-width: 0;
+  min-height: 0;
+  display: flex;
+  flex-direction: column;
+  overflow: hidden;
+  container: scopeplot / size;
+  background: var(--bg-canvas);
+  color: var(--text-primary);
+  font-size: 11.5px;
+}
+.sc-chart.sc-expanded {
+  position: fixed;
+  inset: 0;
+  z-index: 15000;
+}
+.sc-tools, .sc-actions, .sc-legend, .sc-chart button, .sc-menu button {
+  display: flex;
+  align-items: center;
+}
+.sc-tools {
+  height: 31px;
+  flex: none;
+  padding: 3px 7px 3px 12px;
+  gap: 6px;
+  background: var(--bg-card);
+  border-bottom: 1px solid var(--border);
+}
+.sc-tools strong {
+  overflow: hidden;
+  white-space: nowrap;
+  text-overflow: ellipsis;
+  font-size: 12px;
+  font-weight: 600;
+}
+.wb-tile-plot .sc-tools { cursor: grab; padding-left: 4px; }
+.wb-tile-plot .sc-tools:active { cursor: grabbing; }
+.sc-tools .wb-tile-menu-btn { padding: 0; justify-content: center; font-size: 15px; }
+.sc-expanded .wb-tile-menu-btn, .layout-locked .wb-tile-resize { display: none; }
+.layout-locked .wb-tile-hdr, .layout-locked .wb-tile-plot .sc-tools { cursor: default; }
+.sc-actions {
+  margin-left: auto;
+  gap: 3px;
+}
+.sc-chart button, .sc-menu button {
+  font-size: 11px;
+  color: var(--text-secondary);
+  background: transparent;
+  border: 1px solid transparent;
+  border-radius: 4px;
+  padding: 0 6px;
+  height: 22px;
+  white-space: nowrap;
+  cursor: pointer;
+  flex: none;
+}
+.sc-chart button:hover, .sc-menu button:hover {
+  background: var(--bg-btn-hover);
+  border-color: var(--border);
+  color: var(--text-primary);
+}
+.sc-chart button:disabled { opacity: 0.4; cursor: default; }
+.sc-actions button[aria-pressed=true], .sc-menu button[aria-pressed=true] {
+  background: var(--accent-subtle);
+  color: color-mix(in srgb, var(--accent) 72%, var(--text-primary));
+}
+.sc-actions button[data-action=live]::before {
+  content: "";
+  width: 5px;
+  height: 5px;
+  background: var(--text-muted);
+  border-radius: 50%;
+  margin-right: 5px;
+}
+.sc-actions button[data-action=live][aria-pressed=true]::before { background: var(--ok); }
+.sc-actions button[data-action=menu] { letter-spacing: 1px; }
+.sc-actions button svg { width: 13px; height: 13px; }
+.sc-legend {
+  flex: none;
+  height: 27px;
+  overflow-x: auto;
+  overflow-y: hidden;
+  padding: 1px 8px;
+  gap: 2px;
+  scrollbar-width: thin;
+}
+.sc-legend:empty { display: none; }
+.sc-legend .sc-chip { gap: 5px; color: var(--text-primary); touch-action:none; }
+.sc-legend .sc-chip.sc-drop { box-shadow: inset 3px 0 var(--accent); }
+.sc-chip i { width: 14px; height: 3px; border-radius: 2px; }
+.sc-chip[aria-pressed=false] { opacity: .56; }
+.sc-chip[aria-pressed=false] i { height: 1px; }
+.sc-chip[aria-pressed=false] span { text-decoration: line-through; }
+.sc-chip small {
+  font: 10.5px "Cascadia Mono", Consolas, monospace;
+  color: var(--text-secondary);
+}
+.sc-chip small:empty { display: none; }
+.sc-plot {
+  flex: 1 1 0;
+  min-height: 0;
+  position: relative;
+  overflow: hidden;
+}
+.sc-plot canvas {
+  display: block;
+  position: absolute;
+  inset: 0;
+  width: 100%;
+  height: 100%;
+}
+.sc-overlay {
+  touch-action: none;
+  outline: none;
+  cursor: grab;
+}
+.sc-overlay:focus-visible { outline: 1px solid var(--accent); outline-offset: -1px; }
+.sc-delta {
+  position: absolute;
+  top: 4px;
+  right: 12px;
+  padding: 2px 6px;
+  background: color-mix(in srgb, var(--bg-panel) 85%, transparent);
+  color: var(--text-primary);
+  border-radius: 3px;
+  font-size: 10.5px;
+  pointer-events: none;
+}
+.sc-menu {
+  position: fixed;
+  z-index: 16000;
+  width: 202px;
+  max-height: calc(100vh - 12px);
+  overflow: auto;
+  border: 1px solid var(--border-strong);
+  border-radius: 7px;
+  background: var(--bg-panel);
+  box-shadow: var(--shadow-modal);
+  padding: 5px;
+}
+.sc-menu hr { border: none; border-bottom: 1px solid var(--border-strong); margin: 4px 3px; }
+.sc-menu button {
+  font-size: 12px;
+  width: 100%;
+  height: 24px;
+}
+.sc-menu button::before { content: ""; width: 20px; }
+.sc-menu button[aria-pressed=true]::before { content: "✓"; }
+@container scopeplot (max-width: 715px) {
+  .sc-actions button[data-action=undo], .sc-actions button[data-action=redo] { display:none; }
+}
+@container scopeplot (max-width: 510px) {
+  .sc-tools { padding-inline: 5px; }
+  .sc-actions button { padding-inline: 4px; }
+  .sc-actions button[data-action=sync], .sc-actions button[data-action=cursor] { display:none; }
+}
+@container scopeplot (max-width: 315px) {
+  .sc-tools strong, .sc-actions button[data-action=box] { display:none; }
+  .sc-actions { margin-inline:auto; }
+}
+@container scopeplot (max-width: 210px) {
+  .sc-actions button[data-action=live], .sc-actions button[data-action=auto] { display:none; }
+}
+@container scopeplot (max-height: 170px) {
+  .sc-tools, .sc-legend { height: 23px; padding-block: 0; }
+  .sc-chart button { height: 19px; }
+}
+@container scopeplot (max-height: 90px) {
+  .sc-tools { height: 20px; }
+  .sc-legend { display:none; }
+}
+@media print {
+  .sc-tools .sc-actions, .sc-menu { display: none; }
+}

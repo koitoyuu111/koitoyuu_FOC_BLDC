@@ -1,0 +1,164 @@
+/* Non-modal tools. Keep the plot interactive while a trigger is armed. */
+.scope-lab {
+  position: fixed;
+  inset: clamp(54px, 8vh, 86px) 14px 38px auto;
+  z-index: 94;
+  width: min(384px, calc(100vw - 28px));
+  display: flex;
+  flex-direction: column;
+  color: var(--text-primary);
+  background: var(--bg-panel);
+  border: 1px solid var(--border-strong);
+  border-radius: 12px;
+  box-shadow: 0 12px 42px #0003, 0 2px 7px #0002;
+  font: 12.5px/1.5 "Segoe UI", "Microsoft YaHei", sans-serif;
+  font-variant-numeric: tabular-nums;
+  overflow: hidden;
+}
+.scope-lab.sl-left { right: auto; left: 14px; }
+.scope-lab[hidden], .scope-lab [hidden] { display: none !important; }
+.scope-lab header, .scope-lab .sl-row, .scope-lab .sl-brand, .scope-lab h4,
+.scope-lab label.sl-line, .scope-lab nav, .scope-lab-confirm form div {
+  display: flex;
+  align-items: center;
+  gap: 7px;
+}
+.scope-lab header { padding: 13px 14px 11px 17px; }
+.scope-lab .sl-brand { flex: 1; gap: 9px; font-size: 15px; }
+.scope-lab .sl-brand svg { color: var(--accent); }
+.scope-lab :is(button, input, select, textarea), .scope-lab-confirm button {
+  margin: 0;
+  font: inherit;
+  background: var(--bg-input);
+  color: var(--text-primary);
+  border: 1px solid var(--border-strong);
+  border-radius: 6px;
+  min-width: 0;
+  min-height: 32px;
+  padding: 5px 8px;
+  line-height: 1.4;
+}
+.scope-lab button, .scope-lab-confirm button {
+  white-space: nowrap;
+  background: var(--bg-btn);
+  padding: 6px 11px;
+  cursor: pointer;
+}
+.scope-lab button:hover { background: var(--bg-btn-hover); }
+.scope-lab button:disabled, .scope-lab button[aria-busy="true"] { opacity: .54; cursor: default; }
+.scope-lab :focus-visible { outline: 2px solid var(--accent); outline-offset: 1px; }
+.scope-lab button.sl-primary, .scope-lab-confirm button[value="ok"] {
+  background: var(--accent);
+  color: white;
+  border-color: transparent;
+  font-weight: 600;
+}
+.scope-lab button.sl-primary:hover { filter: brightness(1.1); }
+.scope-lab header button {
+  background: transparent;
+  border-color: transparent;
+  color: var(--text-secondary);
+  padding: 0;
+  width: 29px;
+  font-size: 19px;
+}
+.scope-lab nav {
+  margin-inline: 16px;
+  gap: 3px;
+  padding: 3px;
+  border-radius: 7px;
+  background: var(--bg-input);
+}
+.scope-lab nav button {
+  flex: 1;
+  border: 0;
+  background: transparent;
+  color: var(--text-secondary);
+}
+.scope-lab nav button[aria-pressed="true"] {
+  background: var(--bg-btn-active);
+  color: var(--text-primary);
+  box-shadow: 0 1px 4px #0001;
+}
+.scope-lab .sl-armed::after { content: " •"; color: #e69532; }
+.scope-lab .sl-body { overflow: auto; flex: 1; padding: 0 17px 18px; overscroll-behavior: contain; }
+.scope-lab [data-el="directory"], .scope-lab [data-el="stats"], .scope-lab [data-el="events"] { user-select: text; }
+.scope-lab h4, .scope-lab details {
+  margin: 17px 0 0;
+  font-size: 13px;
+  font-weight: 600;
+}
+.scope-lab h4:not(:first-child), .scope-lab details {
+  padding-top: 15px;
+  border-top: 1px solid var(--border);
+}
+.scope-lab h4 span { margin-left: auto; font-weight: 400; color: var(--text-secondary); font-size: 12px; }
+.scope-lab details > :not(summary) { font-weight: normal; }
+.scope-lab summary { cursor: pointer; }
+.scope-lab label { display: grid; gap: 5px; min-width: 0; margin: 12px 0; color: var(--text-secondary); }
+.scope-lab label :is(input, textarea, select) { width: 100%; }
+.scope-lab textarea { resize: vertical; min-height: 56px; }
+.scope-lab input[type="checkbox"] { width: 15px; height: 15px; min-height: 0; accent-color: var(--accent); }
+.scope-lab input[type="range"], .scope-lab progress {
+  width: 100%;
+  accent-color: var(--accent);
+  cursor: pointer;
+  padding-inline: 0;
+}
+.scope-lab progress { cursor: default; height: 7px; margin: 0 0 8px; display: block; }
+.scope-lab .sl-cols { display: grid; grid-template-columns: 1fr 1fr; gap: 10px; }
+.scope-lab label + .sl-cols { margin-top: -10px; }
+.scope-lab .sl-preview { background: var(--border-strong); border-radius: 4px; height: 6px; margin: 3px 0 16px; }
+.scope-lab .sl-preview i { display: block; height: 100%; border-radius: 4px 0 0 4px; background: var(--accent); position: relative; }
+.scope-lab .sl-preview i::after { content:""; position: absolute; right: 0; inset-block: -4px; width: 2px; background: var(--accent); }
+.scope-lab .sl-row { margin: 9px 0; }
+.scope-lab .sl-row > :is(button,input,select,label,span) { flex: 1 0 auto; }
+.scope-lab .sl-row > :is(input,select,label) { flex: 1 1 auto; margin: 0; }
+.scope-lab .sl-row:has(label) { align-items: end; }
+.scope-lab .sl-row > b { font-family: Consolas, monospace; }
+.scope-lab .sl-row > small { white-space: nowrap; margin-left: auto; }
+.scope-lab [data-el="speed"] { min-width: 58px; }
+.scope-lab [data-el="span"] { width: 65px; }
+.scope-lab small, .scope-lab p, .scope-lab time {
+  color: var(--text-secondary); font-size: 11.8px; line-height: 1.65; overflow-wrap: anywhere;
+}
+.scope-lab p { margin: 9px 0; }
+.scope-lab .sl-list { max-height: 245px; overflow: auto; }
+.scope-lab .sl-list button {
+  display: block;
+  text-align: left;
+  white-space: normal;
+  overflow-wrap: anywhere;
+  width: 100%;
+  margin: 5px 0;
+  padding: 9px;
+  border-color: var(--border);
+  background: var(--bg-card);
+}
+.scope-lab .sl-list button:hover, .scope-lab .sl-list button[aria-pressed="true"] {
+  border-color: var(--accent);
+  background: var(--accent-subtle);
+}
+.scope-lab .sl-list button > div { display: flex; justify-content: space-between; align-items: center; gap: 5px; }
+.scope-lab .sl-list time { white-space: nowrap; }
+.scope-lab .sl-list b { min-width: 0; overflow-wrap: anywhere; }
+.scope-lab .sl-row [data-el="compareKey"] { max-width: 100%; }
+.scope-lab [data-el="events"] { max-height: none; }
+.scope-lab [data-el="events"] time { display: block; color: var(--accent); }
+.scope-lab .sl-block, .scope-lab .sl-metrics {
+  background: var(--bg-card);
+  padding: 12px;
+  border: 1px solid var(--border);
+  border-radius: 8px;
+  margin: 12px 0;
+  overflow-wrap: anywhere;
+}
+.scope-lab .sl-metrics { display: grid; grid-template-columns: repeat(3,minmax(0,1fr)); gap: 10px; }
+.scope-lab .sl-metrics strong { display: block; font: 600 15px/1.6 Consolas, monospace; }
+.scope-lab canvas { display: block; width: 100%; margin: 7px 0; border-radius: 6px; background: var(--bg-canvas); }
+.scope-lab .sl-info { background: var(--accent-subtle); padding: 10px 14px; overflow-wrap: anywhere; }
+.scope-lab .sl-error, .scope-lab [data-el="recordError"] { color: var(--red, #ec6d4d); }
+.scope-lab-confirm { background: var(--bg-panel); color: var(--text-primary); padding: 20px; border: 1px solid var(--border-strong); border-radius: 12px; margin: auto; width: 385px; }
+.scope-lab-confirm::backdrop { background: #0006; }
+.scope-lab-confirm p { font-size: 13px; margin: 15px 0; line-height: 1.6; overflow-wrap: anywhere; }
+.scope-lab-confirm form div { justify-content: flex-end; }
