@@ -1,0 +1,19 @@
+{
+  "name": "koitoyuu-scope",
+  "version": "3.0.0",
+  "private": true,
+  "description": "A desktop telemetry workbench for serial, UDP, TCP and 4310 motor development",
+  "author": "koitoyuu",
+  "contributors": [
+    "ChengJia (FluxScope)"
+  ],
+  "license": "MIT",
+  "engines": {
+    "node": ">=22"
+  },
+  "scripts": {
+    "build": "cargo build --release --locked --features custom-protocol --manifest-path src-tauri/Cargo.toml --bin FluxScope",
+    "test": "node --test tests/chart.test.cjs tests/group.test.cjs tests/controls.test.cjs tests/host_status.test.cjs tests/lab.test.cjs tests/project.test.cjs",
+    "test:rust": "cargo test --locked --lib --manifest-path src-tauri/Cargo.toml"
+  }
+}

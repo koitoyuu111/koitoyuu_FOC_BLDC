@@ -23,6 +23,6 @@ if __name__ == "__main__":
     if args.image_dir:
         run(sys.executable, "tests/verify_image.py", args.image_dir.resolve())
     if not args.firmware_only:
-        for source in sorted((ROOT / "FluxScope/ui").glob("*.js")):
+        for source in sorted((ROOT / "Koitoyuu-Scope/ui").glob("*.js")):
             run("node", "--check", source.relative_to(ROOT))
         run("node", "--test", "tests/host_status.test.cjs", "tests/chart.test.cjs", "tests/lab.test.cjs", "tests/group.test.cjs", "tests/mapping.test.cjs", "tests/workbench.test.cjs")

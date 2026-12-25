@@ -1,4 +1,4 @@
-"""Check a locally built FluxScope Windows ZIP and run its stdio entry point."""
+"""Check a locally built Koitoyuu Scope Windows ZIP and run its stdio entry point."""
 import argparse
 import hashlib
 import json
@@ -12,15 +12,24 @@ def verify(package):
     with tempfile.TemporaryDirectory(prefix="fluxscope_test_") as temp:
         work = Path(temp)
         with zipfile.ZipFile(package) as archive:
-            names = ["FluxScope.exe", "WebView2Loader.dll", "LICENSE", "portable_data/说明.txt"]
-            names.extend(name for name in ("使用指南.md", "模拟速度环.csv", "固件指令速查.md")
-                         if (package.parent / "FluxScope" / name).is_file())
-            if sorted(archive.namelist()) != sorted("FluxScope/" + n for n in names):
-                raise ValueError("Archive file list differs from build output")
+            names = [
+                "Koitoyuu Scope.exe", "LICENSE", "NOTICE.md", "THIRD_PARTY_NOTICES.txt",
+                "README.md", "CHANGELOG.md", "CONTRIBUTING.md", "使用指南.md", "固件指令速查.md",
+                "examples/模拟速度环.csv", "docs/使用手册.md", "docs/工程文档.md",
+                "docs/正式版工作台.png", "docs/工程导入预览.png", "docs/工作台方案.png",
+                "docs/界面原型.html", "使用手册.html", "portable_data/README.txt",
+            ]
+            prefix = "Koitoyuu Scope/"
+            if prefix + "WebView2Loader.dll" in archive.namelist():
+                names.append("WebView2Loader.dll")
+            files = [entry.filename for entry in archive.infolist() if not entry.is_dir()]
+            if sorted(files) != sorted(prefix + n for n in names):
+                raise ValueError("Unexpected portable archive contents")
+            checksum = package.with_name(package.name + ".sha256")
+            if hashlib.sha256(package.read_bytes()).hexdigest() != checksum.read_text(encoding="utf-8-sig").split()[0]:
+                raise ValueError("Archive checksum mismatch")
             for name in names:
-                content = archive.read("FluxScope/" + name)
-                if content != (package.parent / "FluxScope" / name).read_bytes():
-                    raise ValueError(f"Archive differs from build output: {name}")
+                content = archive.read(prefix + name)
                 dest = work / name
                 dest.parent.mkdir(exist_ok=True)
                 dest.write_bytes(content)
@@ -32,7 +41,7 @@ def verify(package):
             {"jsonrpc": "2.0", "id": 2, "method": "tools/list"},
         ]
         run = subprocess.run(
-            [str(work / "FluxScope.exe"), "--mcp"], cwd=work,
+            [str(work / "Koitoyuu Scope.exe"), "--mcp"], cwd=work,
             input="".join(json.dumps(req) + "\n" for req in requests),
             stdout=subprocess.PIPE, encoding="utf-8", timeout=25, check=True,
             creationflags=subprocess.CREATE_NO_WINDOW,
@@ -50,5 +59,5 @@ def verify(package):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser()
-    parser.add_argument("package", type=Path, help="Windows ZIP next to the FluxScope directory")
+    parser.add_argument("package", type=Path, help="Windows ZIP next to its .sha256 file")
     verify(parser.parse_args().package)

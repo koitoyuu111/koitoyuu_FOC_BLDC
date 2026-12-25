@@ -3,7 +3,7 @@ const test = require("node:test");
 const assert = require("node:assert/strict");
 const {
   ScopeChart, zoom, constrain, ticks, fitExtent, nearest, visibleExtent, autoBounds
-} = require("../FluxScope/ui/scopechart.js");
+} = require("../Koitoyuu-Scope/ui/scopechart.js");
 
 const equal = (actual, expected) => assert.ok(Math.abs(actual - expected) < 1e-9, actual + " != " + expected);
 const tr = {key:"CH0", label:"Iq", t:[0,.1,.2,.3,.4], y:[-8, 0, 2, 0, 8]};
@@ -224,7 +224,7 @@ test("all modes draw millisecond axes, finite geometry and markers", () => {
   equal(marks[1],.02);
 });
 
-const probe=require("../FluxScope/ui/measurement.js");
+const probe=require("../Koitoyuu-Scope/ui/measurement.js");
 test("probe hits visible samples in CSS pixels, preserves units and clears on blank only",()=>{
   for(const mode of ["shared","stacked","independent"]) {
     const {chart,calls}=fixture({mode});

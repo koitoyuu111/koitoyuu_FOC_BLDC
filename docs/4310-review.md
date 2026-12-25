@@ -1,8 +1,8 @@
 # 4310 工程复核与实验档案
 
-对应 v4.0 硬件、App 3.0.0、Bootloader R2 和 FluxScope 3.0.0 的 4310 定制版。固件目录沿用 R2 命名。最新变化集中在上位机，已经运行 App 3.0.0 的设备无需为布局和档案功能重新烧录。
+对应 v4.0 硬件、App 3.0.0、Bootloader R2 和 Koitoyuu Scope 3.0.0。固件目录沿用 R2 命名。最新变化集中在上位机，已经运行 App 3.0.0 的设备无需为布局和档案功能重新烧录。
 
-[项目文章](https://koitoyuu111.github.io/posts/2026-foc-4310-bldc/) · [完整固件说明](../4310-完整固件工程-R2/README.md) · [上位机指南](../FluxScope/使用指南.md) · [协议与参数](../FluxScope/固件指令速查.md)
+[项目文章](https://koitoyuu111.github.io/posts/2026-foc-4310-bldc/) · [完整固件说明](../4310-完整固件工程-R2/README.md) · [上位机指南](../Koitoyuu-Scope/使用指南.md) · [协议与参数](../Koitoyuu-Scope/固件指令速查.md)
 
 ## 硬件与固件如何对应
 
@@ -32,20 +32,19 @@
 
 ![模拟驱动异常，无波形时的故障记录](images/4310-fault.png)
 
-## 离线复测与目录兼容
+## 离线回归
 
-本次复测使用独立工作副本，不需要串口、下载器或电机。需要 Python、GCC、Node.js 和能编译本机程序的 rustc。仓库中的 `tests/mapping.test.cjs` 仍从根目录旧路径读取三个文件。为了和其他回归使用同一版固件，在独立副本里补齐路径后运行下列命令。已有旧版同名工程时请另取干净副本，避免覆盖旧文件。
+准备 Python、GCC、Node.js 22 或更高版本，以及能编译本机程序的 rustc。以下命令从仓库根目录执行，无需串口或电机。通道映射测试直接读取 4310-完整固件工程-R2 下的 App 源码。
 
 ```powershell
-$source = '4310-完整固件工程-R2/koitoyuu_FOC_4310/MDK-ARM/Hardware'
-$target = 'koitoyuu_FOC_4310/MDK-ARM/Hardware'
-if (Test-Path -LiteralPath 'koitoyuu_FOC_4310') { throw '请在干净副本中运行' }
-New-Item -ItemType Directory -Path $target -Force | Out-Null
-foreach ($file in 'Moto.h','Moto.c','Calib.h') {
-  Copy-Item -LiteralPath (Join-Path $source $file) -Destination $target
-}
 python -B tests/run.py
+cd Koitoyuu-Scope
+npm test
 ```
+
+Koitoyuu Scope 3.0.0 的标准源码内含 65 条指令。仓库测试逐项核对 R2 固件实现的 63 条指令，同时校验两条扩展指令的名称、编号和默认帧。R2 不支持启动明细（0x62）或停机重新初始化（0x75）。
+
+## 早期版本验收记录
 
 | 证据来源 | 结果 |
 | --- | --- |

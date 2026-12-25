@@ -7,7 +7,7 @@ const { join } = require('node:path');
 const { tmpdir } = require('node:os');
 const { execFileSync } = require('node:child_process');
 const { runInNewContext } = require('node:vm');
-const source = file => readFileSync(join(__dirname, '..', 'FluxScope', file), 'utf8');
+const source = file => readFileSync(join(__dirname, '..', 'Koitoyuu-Scope', file), 'utf8');
 
 function panel() {
   const timers = new Map(), calls = [];

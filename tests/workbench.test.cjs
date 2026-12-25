@@ -1,8 +1,8 @@
 const test=require("node:test"),assert=require("node:assert/strict");
 const path=require("node:path"),fs=require("node:fs");
 global.window={};
-require("../FluxScope/ui/foc4310.js");
-require("../FluxScope/ui/workbench-commands.js");
+require("../Koitoyuu-Scope/ui/foc4310.js");
+require("../Koitoyuu-Scope/ui/workbench-commands.js");
 const c=window.WorkbenchCommands;
 const hw=path.join(__dirname,"../4310-完整固件工程-R2/koitoyuu_FOC_4310/MDK-ARM/Hardware");
 const source=f=>fs.readFileSync(path.join(hw,f),"utf8");
@@ -11,10 +11,16 @@ test("catalog matches every R2 command symbol, dispatcher and default frame",()=
   const defines=Object.fromEntries([...source("vofa_proto.h").matchAll(/#define\s+(VOFA_\w+_ID)\s+(0x\w\w)u/g)].map(m=>[m[1],m[2]]));
   const pairs=[...source("vofa.h").matchAll(/\b(CMD_\w+)\s*=\s*(\w+)/g)].map(([,k,v])=>[k,Number(defines[v]||v)]);
   assert.equal(pairs.length,63);
-  assert.deepEqual(Object.fromEntries(c.catalog.map(item=>[item.symbol,item.id])),Object.fromEntries(pairs));
+  // These two host commands require a newer controller than the bundled R2.
+  const extensions=[["CMD_DIAG_QUERY",0x62],["CMD_DRIVER_REINIT",0x75]];
+  const expected=[...pairs,...extensions];
+  assert.equal(c.catalog.length,expected.length);
+  assert.equal(new Set(c.catalog.map(item=>item.id)).size,expected.length);
+  assert.deepEqual(Object.fromEntries(c.catalog.map(item=>[item.symbol,item.id])),Object.fromEntries(expected));
   const code=source("vofa_cmd.c").replace(/\/\*[^]*?\*\//g,"");
+  for(const [symbol] of pairs) assert.match(code,new RegExp("\\b"+symbol+"\\b"));
+  for(const [symbol] of extensions) assert.doesNotMatch(code,new RegExp("\\b"+symbol+"\\b"));
   for(const item of c.catalog){
-    assert.match(code,new RegExp("\\b"+item.symbol+"\\b"));
     assert.ok(item.category);
     c.validate(item.id,item.defVal);
     assert.equal(frame(item.template,{value:item.defVal}),window.Foc4310.buildFrameHex(item.id,item.defVal));
@@ -54,7 +60,7 @@ test("custom bytes preserve HEX and standard switch uses group-aware dispatch",(
 
 
 test("App 3.0 key parameter order, access and limits match the firmware",()=>{
-  require("../FluxScope/ui/tune-list.js");
+  require("../Koitoyuu-Scope/ui/tune-list.js");
   const list=window.TuneList;
   const rows=source("tune.def").trim().split(/\r?\n/);
   assert.equal(rows.length,40);
@@ -69,7 +75,7 @@ test("App 3.0 key parameter order, access and limits match the firmware",()=>{
   });
 });
 
-require("../FluxScope/ui/layout.js");
+require("../Koitoyuu-Scope/ui/layout.js");
 const {gridRect, drawerWidth}=window.FluxLayout;
 test("workbench eight resize directions anchor the opposite edges, clamp and preserve the original",()=>{
   for(const type of ["plot","command","hardware","tuning","preset","mode_bar","value","gauge","slider","button","terminal"]) {
@@ -109,7 +115,7 @@ test("fractional layout, 5px magnet, guides and modifier keys",()=>{
   assert.equal(drag(500,-500).rect.h,1);
   assert.equal(freeRect(t,"move",-400,20,100,80,peers).rect.x,0);
 });
-require("../FluxScope/ui/journal.js");
+require("../Koitoyuu-Scope/ui/journal.js");
 const {faults,snapshot,differences}=window.ExperimentJournal;
 test("fault edges ignore ordinary stops, a historical reason and an unchanged latch",()=>{
   const normal={flags:6,driver:0,step:0,reason:8};

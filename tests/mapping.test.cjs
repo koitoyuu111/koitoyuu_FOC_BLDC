@@ -5,9 +5,9 @@ const path = require("node:path");
 const vm = require("node:vm");
 
 const read = file => fs.readFileSync(path.join(__dirname, "..", file), "utf8");
-const hardware = file => read("koitoyuu_FOC_4310/MDK-ARM/Hardware/" + file);
+const hardware = file => read("4310-完整固件工程-R2/koitoyuu_FOC_4310/MDK-ARM/Hardware/" + file);
 const context = { window: {} };
-vm.runInNewContext(read("FluxScope/ui/foc4310.js"), context);
+vm.runInNewContext(read("Koitoyuu-Scope/ui/foc4310.js"), context);
 const foc = context.window.Foc4310;
 const header = hardware("Moto.h");
 const source = hardware("Moto.c").replace(/\/\*[^]*?\*\//g, "");

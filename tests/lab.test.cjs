@@ -1,6 +1,6 @@
 const test = require("node:test");
 const assert = require("node:assert/strict");
-const lab = require("../FluxScope/ui/scope-lab.js");
+const lab = require("../Koitoyuu-Scope/ui/scope-lab.js");
 
 const vp = {
   full_t_min: 1, full_t_max: 4, view_t_min: 1.5, view_t_max: 2.5,

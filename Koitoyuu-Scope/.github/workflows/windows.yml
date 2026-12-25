@@ -1,0 +1,36 @@
+name: Windows build and checks
+
+on:
+  push:
+    branches: [main, master]
+  pull_request:
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  desktop:
+    runs-on: windows-latest
+    steps:
+      - uses: actions/checkout@v4
+      - uses: actions/setup-node@v4
+        with:
+          node-version: '24'
+      - name: Verify sources
+        shell: pwsh
+        run: |
+          rustc -V
+          npm test
+          if ($LASTEXITCODE) { exit $LASTEXITCODE }
+          npm run test:rust
+      - name: Build portable edition
+        shell: pwsh
+        run: ./scripts/build-windows.ps1
+      - uses: actions/upload-artifact@v4
+        with:
+          name: Koitoyuu-Scope-Windows
+          path: |
+            dist/*.zip
+            dist/*.sha256
+          if-no-files-found: error

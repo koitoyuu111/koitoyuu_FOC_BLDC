@@ -1,9 +1,9 @@
 // Regenerate the reference from the same metadata used by the R2 workbench.
 const fs=require("node:fs"), path=require("node:path");
 global.window={};
-require("../FluxScope/ui/foc4310.js");
-require("../FluxScope/ui/workbench-commands.js");
-require("../FluxScope/ui/tune-list.js");
+require("../Koitoyuu-Scope/ui/foc4310.js");
+require("../Koitoyuu-Scope/ui/workbench-commands.js");
+require("../Koitoyuu-Scope/ui/tune-list.js");
 const c=window.WorkbenchCommands;
 const tick=s=>String.fromCharCode(96)+s+String.fromCharCode(96);
 let lines=[
@@ -11,7 +11,7 @@ let lines=[
   "",
   "## 工作台发送方式",
   "",
-  "在工作台打开「指令库」，按命令号、宏名或中文名称搜索，选中指令后可调整控件类型与初值。点击「添加到工作区」只创建控件。若没有可用空位，程序会另建一页。用控件标题栏的 ⋮ 可编辑、复制或删除。滑条和开关只修改待发值，点击发送才写入通信端口。",
+  "在工作台打开「指令库」，按命令号、宏名或中文名称搜索，选中指令后可调整控件类型与初值。点击「添加到工作区」只创建控件。若没有可用空位，当前工作页向下扩展。用控件标题栏的 ⋮ 可编辑、复制或删除。滑条和开关默认手动发送，导入工程或编辑控件后请核对实际发送方式。",
   "",
   "工作台保留了 "+c.catalog.length+" 条 VOFA 指令。下行格式是 "+tick("FF FE <命令号> <4 字节 float32 小端>")+"，共 7 字节。数值采用十进制输入，表中示例仅用于核对编码。上位机对部分参数采用比固件更窄的推荐输入范围。固定动作仍发 4 字节参数。下发成功仅表示写入端口，固件可根据模式、校准和急停状态拒绝执行。",
   "",
@@ -43,7 +43,7 @@ for(const kind of new Set(c.catalog.map(i=>i.category))){
   }
 }
 lines.push("","## 设备页管理协议","",
-"管理指令由设备页自动组合，独立于 63 条工作台指令。0x70 读取版本和快照，页码 0 至 7 每页返回 5 项，127 用于核对事务状态。0x71 开始暂存，0x80 至 0x9C 按下表编号写入暂存区，0x72 校验并提交至 RAM。0x73 和 0x74 只在单独确认永久保存后执行。固件拒绝过期、参数已变、校验失败或未停机的提交。详见 Hardware/tune.inc。","",
+"管理指令由设备页自动组合，独立于 "+c.catalog.length+" 条工作台指令。0x70 读取版本和快照，页码 0 至 7 每页返回 5 项，127 用于核对事务状态。0x71 开始暂存，0x80 至 0x9C 按下表编号写入暂存区，0x72 校验并提交至 RAM。0x73 和 0x74 只在单独确认永久保存后执行。固件拒绝过期、参数已变、校验失败或未停机的提交。详见 Hardware/tune.inc。","",
 "| 编号 | 分组 | 参数 | 字段 | 单位 | 可调范围 |","|---|---|---|---|---|---|");
 window.TuneList.forEach((p,i)=>lines.push("| "+[i,p.group,p.name,tick(p.key),p.unit||"—",p.min==null?"只读":p.key.endsWith("_en")?"0 或 1":p.min+" ～ "+p.max].join(" | ")+" |"));
 lines.push("","## 独立的 USB OTA 协议","","升级入口在「设备 → 固件烧录 → USB OTA」。下面这些帧不属于 VOFA 指令库。普通工作区不要发送升级帧。","","| 阶段 | 字节或格式 | 作用 |","|---|---|---|",
@@ -53,6 +53,6 @@ lines.push("","## 独立的 USB OTA 协议","","升级入口在「设备 → 固
 "| 结束帧 | 4F 54 41 02 | 回读校验、提交参数、重启 |",
 "| 应答 | 06 / 15 | ACK / NAK |",
 "| 启动查询 | FF FE 6F + 查询号 f32le | R2 引导程序在未传输时返回启动拒绝原因 |",
-"","按 App 3.0.0 和 Bootloader R2 的 vofa.h、vofa_cmd.c、vofa_proto.h、usbd_cdc_if.c 与 boot_proto.c 核对。0x62 只见于旧注释，当前派发代码没有实现。","");
-fs.writeFileSync(path.join(__dirname,"../FluxScope/固件指令速查.md"),lines.join("\n"),"utf8");
+"","本仓库的 R2 配套 App 实现 63 条工作台指令。0x62 启动明细与 0x75 停机重新初始化仅适用于实现了这两条扩展指令的新版固件。使用 R2 请通过 0x6E 和 0x6F 查询运行与硬件状态。","");
+fs.writeFileSync(path.join(__dirname,"../Koitoyuu-Scope/固件指令速查.md"),lines.join("\n"),"utf8");
 

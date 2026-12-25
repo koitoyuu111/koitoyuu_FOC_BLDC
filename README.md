@@ -1,33 +1,24 @@
-# koitoyuu 24V 4310 FOC BLDC 全栈驱动系统（App 3.0.0 + Bootloader R2 + FluxScope 3.0 + v4.0 硬件）
+# koitoyuu FOC BLDC · 24 V 4310 电机驱动与调试
 
-> **面向 24V / 4310 关节与云台无刷电机的全栈开源驱动方案**
->
-> - **硬件平台**：STSPIN32G4（STM32G431VB 170 MHz + 三相半桥栅驱 + 内部 Buck）· 4 层自制 PCB v4.0 · 6× AO4266 · 3× INA240A1 + 50 mΩ 相线采样 · 板载 21 位 MT6835 磁编码器 · FDCAN1 + Type-C USB CDC
-> - **固件架构（App 3.0.0 + Bootloader R2）**：20 kHz 电流环 / 4 kHz 速度环 / 1 kHz 梯形位置环 + 1024 点齿槽转矩前馈 + 精确指数离散 SMO+PLL 无感闭环 + 40 项快照、29 项双页保存 + USB CDC OTA 校验
-> - **配套上位机（FluxScope 3.0 · 4310）**：Rust + Tauri v2 原生桌面示波与分析工作台 · 8 组映射，每次上报 12 路 · 63 条固件指令库 · 40 项参数 RAM/Flash 事务调参 · 内置 16 个 AI MCP 工具 · 双材质视觉主题
->
-> 📖 **深度技术复盘文章**：[koitoyuu 嵌入式档案库 · 24V 4310 FOC 全栈系统设计](https://koitoyuu111.github.io/posts/2026-foc-4310-bldc/) · **交互式 FOC 原理学习站**：[koitoyuu FOC Lab](https://koitoyuu111.github.io/foc/)
+从 STSPIN32G4 驱动板到 **[Koitoyuu Scope](Koitoyuu-Scope/)** 桌面上位机，这个仓库收录了我为 4310 无刷电机制作的四层 PCB、FOC 固件、USB 升级程序和调试工具。
 
----
+**[上位机源码](Koitoyuu-Scope/) · [使用手册](Koitoyuu-Scope/docs/使用手册.md) · [固件工程](4310-完整固件工程-R2/) · [原理图与 PCB](ProPrj_foc_4310_stspin32g4_4.0_2026-11-24.epro2) · [调试笔记](docs/4310-review.md)**
 
-[查看本版工程复核、实验档案与离线测试说明](docs/4310-review.md)
+| 模块 | 当前版本 | 主要功能 |
+| --- | --- | --- |
+| 驱动板 | v4.0 | STSPIN32G4、MT6835 磁编码器、三相电流采样、USB CDC 和 FDCAN |
+| 电机固件 | App 3.0.0 · Bootloader R2 | 电流、速度与位置闭环，有感与无感控制，齿槽补偿和 USB OTA |
+| Windows 上位机 | Koitoyuu Scope 3.0.0 | 实时示波、自定义控件、参数读写、实验对比和工程导入导出 |
 
-## 一、硬件设计与上位机预览
+## 一、Koitoyuu Scope 与硬件预览
 
-### 1. FluxScope 3.0 · 4310 桌面测控工作台（实体纸壳 / 孤星玻璃双主题）
+![Koitoyuu Scope 使用模拟速度环数据展示转速、电流与工作区控件](Koitoyuu-Scope/docs/正式版工作台.png)
 
-| 实体纸壳主题（日间工作台 + 双游标测量） | 孤星玻璃主题（夜间工作台 + 8 组通道映射） |
-| --- | --- |
-| ![FluxScope Paper Theme](docs/images/fluxscope-paper.png) | ![FluxScope Glass Theme](docs/images/fluxscope-glass.png) |
+**手边没有电机也可以试用。** 按下方说明编译上位机，点击「打开 CSV」，选择 [模拟速度环.csv](Koitoyuu-Scope/examples/模拟速度环.csv)，切到第 3 组「速度环」。左键双击曲线取两点测量，按 F 适应全图，右键选择每张图需要显示的通道。
 
-<details>
-<summary>展开查看：4310 R2 硬件启动诊断面板</summary>
+[项目设计文章](https://koitoyuu111.github.io/posts/2026-foc-4310-bldc/) · [koitoyuu FOC Lab](https://koitoyuu111.github.io/foc/)
 
-![FluxScope Hardware Diagnostics](docs/images/fluxscope-hardware.png)
-
-</details>
-
-### 2. STSPIN32G4 v4.0 原理图与 4 层 PCB 版图
+### STSPIN32G4 v4.0 原理图与 4 层 PCB 版图
 
 | 完整原理图（`foc_4310_stspin32g4_4.0`） | 4 层自制 PCB 版图（独立 PGND/GND 分区 + 板载 MT6835） |
 | --- | --- |
@@ -46,12 +37,13 @@ koitoyuu_FOC_BLDC/
 │   ├── 4310_DAP_Download.uvprojx               # CMSIS-DAP 联合下载专用 Keil 工程
 │   ├── build_swd.py                            # 双工程编译 + 匹配 CRC32 联合 HEX 生成脚本
 │   └── README.md                               # 固件编译、调参分区与 R2 启动排查手册
-├── FluxScope/                                  # 最新版定制上位机源码（Rust + Tauri v2 + Canvas2D）
-│   ├── src-tauri/                              # Rust 高速串口/UDP/TCP 引擎 + FFT + 16 MCP Tools
-│   ├── ui/                                     # 8 组工作台、63 条指令库、40 项设备参数与双主题 UI
-│   ├── 使用指南.md                              # 3.0 完整操作指南与 96 路通道映射表
-│   ├── 固件指令速查.md                          # 63 条应用指令、字节模板与工作区参数表
-│   └── LICENSE                                 # 原始 MIT 许可与作者署名
+├── Koitoyuu-Scope/                             # Windows 上位机标准源码
+│   ├── src-tauri/                              # Rust 后端与 Tauri 2 桌面入口
+│   ├── ui/                                     # 示波器、控件、调参与分析界面
+│   ├── scripts/                                # Windows 便携包构建
+│   ├── docs/                                   # 工程文档与使用手册
+│   ├── examples/                               # 离线模拟数据
+│   └── tests/                                  # 上位机回归测试
 ├── ProPrj_foc_4310_stspin32g4_4.0_2026-11-24.epro2  # 嘉立创 EDA 专业版 v4.0 原理图与 PCB 工程
 ├── tests/                                      # 自动化回归测试套件（4 组 C + 54 项 Node + GUI/SWD 校验）
 ├── docs/                                       # 原理图/PCB/上位机高清截图与 R2 验收记录
@@ -124,17 +116,16 @@ flowchart TD
 
 ---
 
-## 五、最新版上位机（`FluxScope 3.0 · 4310`）
+## 五、Koitoyuu Scope 3.0.0
 
-基于 [ChengJia/FluxScope](https://github.com/ChengJiaAI/FluxScope)（MIT License）针对 4310 FOC 深度定制演进，采用 **Rust + Tauri v2 + 原生 HiDPI Canvas2D**：
+[工程文档](Koitoyuu-Scope/docs/工程文档.md) · [使用指南与通道映射](Koitoyuu-Scope/使用指南.md) · [固件指令速查](Koitoyuu-Scope/固件指令速查.md) · [更新记录](Koitoyuu-Scope/CHANGELOG.md)
 
-- **实验档案**支持对比 40 项回读值、回填 29 项参数草稿。故障黑匣子尽量保留检测前 1.5 秒和检测后 0.5 秒的波形。约 500 ms 的状态轮询仅用于事后分析。
-- **双材质主题与统一工作台**：内置 koitoyuu 博客同款「实体纸壳」与「孤星玻璃」主题，支持 **8 组调试工作区 × 12 路通道（96 路映射）** 自动联动、多级 Min/Max 峰值保真缩放（最高支持千万级帧缓冲回放）、双游标 `T1/T2` 测量、触发、冻结、独立显示增益与全通道 CSV 导出。
-- **63 条指令库 + 40 项参数管理 + 硬件启动诊断**：
-  - 覆盖 63 条定长 7B 应用指令（`FF FE <cmd> <float32 LE>`）与 `0x6E / 0x6F` 实时状态/硬件诊断查询（直观展示 Bootloader/App 态、`WAKE/READY/nFAULT`、`TIM1/MOE`、ADC 采样频率、母线估算与急停锁存）；
-  - 设备页一键读取 40 项参数，将「应用到 RAM」与「永久写入 Flash」双步分离确认，并集成 CMSIS-DAP / Keil 一键烧录入口。
-- **六合一静态精析工作台**：多维叠图与 $\Delta$ 残差量化、多轮阶跃整定 PK 表（$t_r / t_p / \sigma\% / t_s / \text{RMSE}$）、加窗 FFT/THD 与 $1f_e/2f_e/5f_e/6f_e/7f_e$ 谐波成因标注、离线数字滤波器沙盒（一键生成 MCU C 代码）、X-Y 空间矢量圆包络与全通道统计总表。
-- **AI 原生双向 MCP 直连（16 Tools）**：单文件内置 Stdio（`FluxScope.exe --mcp`）与 HTTP JSON-RPC（`127.0.0.1:18580/mcp`），支持智能体直接读波、调通配、跑阶跃评分与设计滤波器。
+- **通用设备**支持串口、UDP 和 TCP。可建立 1 至 64 路本地通道组，给按钮、开关、滑块配置字节模板，按需选择手动、松手或限频发送。
+- **4310 电机**内置 8 组映射，固件每次上报一组 12 路数据。普通波形帧不含组号，首次连接请核对两端组号。自动跟随默认关闭。
+- **调参与记录**支持回读 40 项参数，其中 29 项可调。应用到 RAM 与永久写入 Flash 分开确认。可保存实验档案、对比波形、分析阶跃响应和频谱。
+- **工作区共享**使用 `.kscope` 导出控件和布局，波形另存为 CSV。旧版用户请先导出工程，再在新程序里导入。HTTP MCP 默认关闭。
+
+> **R2 兼容范围**　上位机指令库有 65 条指令，其中本仓库的 [R2 配套 App](4310-完整固件工程-R2/koitoyuu_FOC_4310/MDK-ARM/Hardware/vofa.h) 实现 63 条。请使用 `0x6E` 查询运行状态，使用 `0x6F` 查询硬件状态。启动明细 `0x62` 和停机重新初始化 `0x75` 需要支持它们的新版固件。
 
 ---
 
@@ -148,19 +139,26 @@ python build_swd.py
 - 脚本调用本机 Keil µVision 5（ARMCC V5.06）全量编译 App（`Code=59,100 B`）与 Bootloader（`Code=17,222 B`），均为 **0 Error / 0 Warning**；
 - 自动校验向量表与地址并生成包含匹配 CRC32 OTA 参数页的稀疏联合镜像 `4310_SWD.hex`（最高地址 `0x0801C01F`，**不覆盖第 63 页校准数据**），可用 `4310_DAP_Download.uvprojx` 或上位机「设备 → 固件烧录」一次烧录。
 
-### 2. 上位机源码编译
-环境要求：Rust 1.78+、Node.js 18+（Windows 需 MSVC Build Tools）：
+### 2. 编译 Koitoyuu Scope
+
+标准源码直接放在 [Koitoyuu-Scope/](Koitoyuu-Scope/) 中。准备 Windows x64、Rust stable、配套链接工具、PowerShell 7 和 WebView2 Runtime。首次编译由 Cargo 联网下载锁定版本的依赖。使用 GNU 工具链时建议选择纯英文路径。
+
+从仓库根目录运行以下命令。
+
 ```powershell
-cd FluxScope/src-tauri
-cargo build --release --locked --features custom-protocol --bin FluxScope
+cd Koitoyuu-Scope
+pwsh -File ./scripts/build-windows.ps1
 ```
 
-### 3. 回归测试套件（`tests/`）
-[本版离线复测](docs/4310-review.md)已通过 4 组 C 回归和 54 项 Node 测试。通道映射测试仍依赖旧目录，请先按复测说明在临时副本中准备路径。早期的加速记录、模拟 Flash 和桌面测试见[历史验收](docs/验收记录.md)。
+解压 `dist/Koitoyuu-Scope-3.0.0-windows-x64.zip`，运行 `Koitoyuu Scope.exe`。包内含使用手册和示例 CSV。上位机可独立编译，使用 Keil 下载功能时才需要安装 µVision。
+
+### 3. 离线回归
+
+在仓库根目录运行 `python -B tests/run.py` 核对固件、通道映射和指令。在 `Koitoyuu-Scope/` 内运行 `npm test` 及 `npm run test:rust` 测试独立上位机。详见[测试环境](docs/4310-review.md)和[历史验收](docs/验收记录.md)。
 
 ---
 
 ## 致谢与许可
 
 - 固件第三方 HAL/CMSIS 与 USB Device Library 遵循 ST 原厂许可（[ST SLA0044](https://www.st.com/SLA0044)）；
-- `FluxScope/` 上位机基于 [ChengJiaAI/FluxScope](https://github.com/ChengJiaAI/FluxScope) 进行 4310 深度定制，保留原始 [MIT License](FluxScope/LICENSE) 与作者署名。
+- [Koitoyuu Scope](Koitoyuu-Scope/) 上位机基于 [ChengJiaAI/FluxScope](https://github.com/ChengJiaAI/FluxScope) 进行 4310 深度定制，保留原始 [MIT License](Koitoyuu-Scope/LICENSE) 与作者署名。另见[来源与再分发说明](Koitoyuu-Scope/NOTICE.md)。

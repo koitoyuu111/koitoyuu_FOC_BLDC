@@ -16,7 +16,7 @@ function fixture(page) {
     setData(view) { this.traces=view.traces; }
   }
   const context = {window:{},ScopeChart:Chart,localStorage:{getItem(k){return this[k]},setItem(k,v){this[k]=v}}};
-  vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../FluxScope/ui/scope-group.js"),"utf8"),context);
+  vm.runInNewContext(fs.readFileSync(path.join(__dirname,"../Koitoyuu-Scope/ui/scope-group.js"),"utf8"),context);
   const coordinator = new context.window.ScopeGroup({page:()=>page,profile:()=>profile,overlay:()=>({}),save:()=>{}});
   const tile = {id:"speed",autoChannels:true,hiddenChannels:["CH1"]};
   const chart = coordinator.mount({},tile,page);

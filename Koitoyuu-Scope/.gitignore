@@ -1,0 +1,48 @@
+# Rust / Tauri build outputs
+/src-tauri/target/
+/src-tauri/WixTools/
+/src-tauri/gen/
+**/*.rs.bk
+*.pdb
+
+# Local staged binaries & portable runtime data
+/release/
+/portable_data/
+*.old
+
+# Node / Web tooling
+/node_modules/
+npm-debug.log*
+
+# OS & Editor metadata
+.DS_Store
+Thumbs.db
+.vscode/
+.idea/
+
+# Keep user projects, captures, local environments and build output private.
+**/portable_data/
+**/node_modules/
+**/target/
+**/recordings/
+**/screenshots/
+**/slices/
+**/profiles/
+/dist/
+/artifacts/
+.env
+.env.*
+*.kscope
+*.log
+*.tmp
+*.exe
+*.dll
+*.bin
+*.hex
+*.zip
+*.csv
+!examples/模拟速度环.csv
+*.key
+*.pfx
+*.pem
+__pycache__/

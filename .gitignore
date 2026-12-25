@@ -22,8 +22,8 @@ JLinkLog.txt
 JLinkSettings.ini
 
 # Rust / Tauri / Node / Python build outputs
-FluxScope/src-tauri/target/
-FluxScope/node_modules/
+Koitoyuu-Scope/src-tauri/target/
+Koitoyuu-Scope/node_modules/
 __pycache__/
 *.py[cod]
 
