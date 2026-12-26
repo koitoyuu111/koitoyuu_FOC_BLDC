@@ -3,10 +3,11 @@ import os
 import zlib
 import struct
 from pathlib import Path
+from firmware_path import PROJECT
 import subprocess
 from tempfile import TemporaryDirectory
 
-HW = Path(__file__).resolve().parents[1] / "4310-完整固件工程-R2" / "koitoyuu_FOC_4310" / "MDK-ARM" / "Hardware"
+HW = PROJECT / "koitoyuu_FOC_4310" / "MDK-ARM" / "Hardware"
 
 
 def main():

@@ -1,9 +1,10 @@
 """Failure injection using the current production startup and offset code."""
 from pathlib import Path
+from firmware_path import PROJECT
 import os, subprocess, tempfile
 
 here = Path(__file__).resolve().parent
-hw = here.parent / "4310-完整固件工程-R2/koitoyuu_FOC_4310/MDK-ARM/Hardware"
+hw = PROJECT / "koitoyuu_FOC_4310/MDK-ARM/Hardware"
 motor = (hw/"Moto.c").read_text(encoding="utf8")
 current = (hw/"moto_current.c").read_text(encoding="utf8")
 

@@ -1,11 +1,12 @@
 """Run the production scheduler and current loop against fake ADC / timer registers."""
 import os
 from pathlib import Path
+from firmware_path import PROJECT
 import subprocess
 from tempfile import TemporaryDirectory
 
 
-APP = Path(__file__).resolve().parents[1] / "4310-完整固件工程-R2" / "koitoyuu_FOC_4310"
+APP = PROJECT / "koitoyuu_FOC_4310"
 HW = APP / "MDK-ARM" / "Hardware"
 
 

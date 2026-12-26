@@ -1,10 +1,11 @@
 """Run the actual C boot acceptance checks against a locally built R2 image."""
 from pathlib import Path
+from firmware_path import PROJECT
 from tempfile import TemporaryDirectory
 import sys, runpy, os, subprocess
 
 root=Path(__file__).resolve().parents[1]
-project=root/"4310-完整固件工程-R2"
+project=PROJECT
 build=runpy.run_path(str(project/"build_swd.py"))
 image=build["decode"](Path(sys.argv[1]))
 base,app,params=[build[k] for k in ("BASE","APP","PARAM")]

@@ -14,7 +14,7 @@ ROOT = Path(__file__).resolve().parent
 FW = "4310-完整固件工程-R2"
 OUT = ROOT / "dist" / "4310"
 IMAGES = ("4310_SWD.hex", "4310_APP_OTA.hex", "4310_Bootloader.hex")
-PACKAGE = "4310-完整工程.zip"
+ARCHIVE_NAME = re.compile(r"(?:4310-完整工程|koitoyuu_24V_4310_[0-9]+\.[0-9]+\.[0-9]+)\.zip")
 
 
 def git(*args):
@@ -31,6 +31,28 @@ def check_tree():
 
 def digest(path):
     return hashlib.sha256(path.read_bytes()).hexdigest()
+
+
+def previous_packages(out, current):
+    """Retire only our last published ZIPs, never unrelated files or modified copies."""
+    manifest = out / "SHA256SUMS.txt"
+    if not manifest.is_file():
+        return []
+    stale = []
+    for line in manifest.read_text("utf8").splitlines():
+        checksum, _, name = line.partition("  ")
+        if name in current or not ARCHIVE_NAME.fullmatch(name):
+            continue
+        path = out / name
+        if path.is_file() and not path.is_symlink() and digest(path) == checksum:
+            stale.append((path, checksum))
+    return stale
+
+
+def retire(stale):
+    for path, checksum in stale:
+        if path.is_file() and not path.is_symlink() and digest(path) == checksum:
+            path.unlink()
 
 
 def main():
@@ -66,23 +88,31 @@ def main():
         _, size, crc = struct.unpack("<III", bytes(joint[i] for i in range(PARAM, PARAM+12)))
         tune = project/"koitoyuu_FOC_4310/MDK-ARM/Hardware/tune.inc"
         version = int(re.search(r"f\[3\]\s*=\s*(\d+)u", tune.read_text("utf8"))[1])
-        summary = (f"4310 App {version//10000}.{version//100%100}.{version%100} / Bootloader R2\n"
+        release = f"{version//10000}.{version//100%100}.{version%100}"
+        folder = "koitoyuu_24V_4310_" + release
+        filename = folder + ".zip"
+        stale = previous_packages(OUT, {filename})
+        summary = (f"4310 App {release} / Bootloader R2\n"
                    f"Git firmware/4310  {commit}\nApp {size} bytes  CRC32 {crc:08X}\n"
                    "4310_SWD.hex          DAP / SWD (Bootloader + App + OTA parameters)\n"
                    "4310_APP_OTA.hex      Koitoyuu Scope USB OTA (App only)\n"
                    "4310_Bootloader.hex   Bootloader only, not for USB OTA\n"
-                   f"Rebuild: {FW}/build_ota_app.cmd\n")
+                   f"Project: {filename}\nRebuild: {folder}/build_ota_app.cmd\n")
         (stage/"VERSION.txt").write_text(summary, encoding="utf8")
-        with ZipFile(stage/PACKAGE, "w", ZIP_DEFLATED) as package, ZipFile(io.BytesIO(archive)) as source:
+        with ZipFile(stage/filename, "w", ZIP_DEFLATED) as package, ZipFile(io.BytesIO(archive)) as source:
             for name in files:
-                package.writestr(name, source.read(name))
+                package.writestr(folder + "/" + name.removeprefix(FW + "/"), source.read(name))
             for name in (*IMAGES, "HEX-SHA256.txt"):
-                package.write(project/name, FW+"/"+name)
-            package.write(stage/"VERSION.txt", "VERSION.txt")
-        with ZipFile(stage/PACKAGE) as package:
-            if package.testzip() or any(package.read(FW+"/"+n) != (stage/n).read_bytes() for n in IMAGES):
+                package.write(project/name, folder+"/"+name)
+            package.write(stage/"VERSION.txt", folder+"/VERSION.txt")
+        with ZipFile(stage/filename) as package:
+            if package.testzip() or any(package.read(folder+"/"+n) != (stage/n).read_bytes() for n in IMAGES):
                 raise ValueError("Release archive verification failed")
-        names = (*IMAGES, PACKAGE, "VERSION.txt")
+            package.extractall(work / "verify")
+        extracted = work / "verify" / folder
+        subprocess.run([sys.executable, "-X", "utf8", "tests/run.py", "--firmware-only"],
+                       cwd=extracted, check=True)
+        names = (*IMAGES, filename, "VERSION.txt")
         (stage/"SHA256SUMS.txt").write_text("".join(f"{digest(stage/n)}  {n}\n" for n in names), encoding="utf8")
         if check_tree() != commit:
             sys.exit("Branch changed during build. Release cancelled.")
@@ -95,6 +125,7 @@ def main():
                 pending.replace(OUT/name)
             finally:
                 pending.unlink(missing_ok=True)
+        retire(stale)
         print(summary, OUT)
 
 

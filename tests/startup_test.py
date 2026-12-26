@@ -1,9 +1,10 @@
 from pathlib import Path
+from firmware_path import PROJECT
 from tempfile import TemporaryDirectory
 import os
 import subprocess
 
-root = Path(__file__).resolve().parents[1] / "4310-完整固件工程-R2"
+root = PROJECT
 boot = root / "koitoyuu_FOC_4310_Bootloader/Boot"
 hw = root / "koitoyuu_FOC_4310/MDK-ARM/Hardware"
 with TemporaryDirectory() as name:
