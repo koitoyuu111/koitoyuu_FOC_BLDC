@@ -28,6 +28,7 @@ static void Vofa_AbortBgTasks(void)
 /* 主循环独占。急停后须显式选择空闲，才能重新选模式并启动。 */
 static uint8_t s_estop;
 #include "tune.inc"
+#include "speed_fit.inc"
 
 static void Vofa_Stop(uint8_t reason)
 {
@@ -109,10 +110,12 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             words[0] = (uint32_t)v >> 8;
             words[1] = 253u;
             words[2] = (uint32_t)v & 255u;
-            if (Trace_Page(words[2], words)) Reply_Words(words);
+            if (words[2] == 194u) { Fit_Status(words); Reply_Words(words); }
+            else if (Trace_Page(words[2], words)) Reply_Words(words);
         }
         return;
     }
+    if (cmd_id >= 0x78 && cmd_id <= 0x7f) { Fit_Command(cmd_id,v); return; }
     if (Tune_Dispatch(cmd_id, v)) { return; }
     if (cmd_id == CMD_STATUS_QUERY || cmd_id == CMD_HW_QUERY)
     {
@@ -141,6 +144,18 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
     if (M0_Param.State == moto_Calib && cmd_id != CMD_VOFA_GRP &&
         cmd_id != CMD_STSPIN_STAT && cmd_id != CMD_IDLE)
     {
+        return;
+    }
+    if (cmd_id == 0xa0u) {
+        /* Never change mode, enable, or base speed. Explicit one-shot only. */
+        if(v==0.0f){M0_Param.sweep_tick=0; M0_Param.sweep_stable=0;return;}
+        if(v==23089.0f && !M0_Param.sweep_tick && M0_Param.sweep_stable>=5000u &&
+           M0_Param.State==moto_Start && M0_Param.Mode==Speed_Mode && M0_Param.spd_en &&
+           M0_Param.spd_target_rpm==400.0f && M0_Param.vofa_grp==VOFA_GRP_SPD &&
+           !Vofa_ProtoStopPending() && Enc_IsHealthy() && !M0_Param.cog_en &&
+           M0_Param.cur_ang_src==CUR_ANG_ENC && !M0_Param.cog_cal && !M0_Param.ang_on){
+            M0_Param.sweep_tick=1;
+        }
         return;
     }
     if (cmd_id == CMD_CALIB || cmd_id == CMD_COG_CAL ||
@@ -397,9 +412,9 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             }
             break;
 
-        case CMD_VOFA_GRP:                          /* 0x31 切显示组：0~9 */
+        case CMD_VOFA_GRP:                          /* 0x31 切显示组：0~10 */
         {
-            uint8_t g = (uint8_t)(_myClamp(v, 0.0f, (float)VOFA_GRP_COMPARE) + 0.5f);
+            uint8_t g = (uint8_t)(_myClamp(v, 0.0f, (float)VOFA_GRP_ENCFIT) + 0.5f);
             M0_Param.vofa_grp = g;
             break;
         }

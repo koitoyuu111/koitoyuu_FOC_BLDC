@@ -319,6 +319,42 @@ void Enc_SetEnabled(uint8_t en)
 }
 
 /* 每拍只消费一笔传输。DMA 完成但角度突跳也当作无效样本。 */
+static void Fit_ResetHistory(void)
+{
+    g_enc.fit_count = 0u;
+    g_enc.fit_error = g_enc.fit_delta = 0.0f;
+    g_enc.fit_x1 = g_enc.fit_x2 = g_enc.fit_y1 = g_enc.fit_y2 = 0.0f;
+}
+
+/* Differentiate the fitted angle with the same linear six-sample estimator.
+ * No trigonometry or table construction in the ADC interrupt. */
+static void Fit_Update(void)
+{
+    uint32_t code = g_enc.fit_dir < 0 ? ((0u - g_enc.raw) & (ENC_RES-1u)) : g_enc.raw;
+    uint32_t j = code >> 13;
+    float a = (float)g_enc.fit_lut[j];
+    float e = (a + ((float)g_enc.fit_lut[j+1]-a)*(float)(code & 8191u)/8192.0f)*1.0e-6f;
+    float *h = g_enc.fit_history;
+    float x,y;
+    uint8_t k = s_th_idx;
+    g_enc.fit_error = e;
+    h[(k+5u)%6u] = e;
+    if (g_enc.fit_count<6u) { ++g_enc.fit_count; }
+    if (g_enc.fit_count<6u) return;
+    x = (5.0f*(e-h[k])+3.0f*(h[(k+4u)%6u]-h[(k+1u)%6u])+
+         h[(k+3u)%6u]-h[(k+2u)%6u])*(20000.0f*60.0f/(ENC_2PI*35.0f));
+#if SPD_LPF_EN
+    y = s_lpf_b0*x+s_lpf_b1*g_enc.fit_x1+s_lpf_b2*g_enc.fit_x2
+        -s_lpf_a1*g_enc.fit_y1-s_lpf_a2*g_enc.fit_y2;
+    g_enc.fit_x2=g_enc.fit_x1; g_enc.fit_x1=x;
+    g_enc.fit_y2=g_enc.fit_y1; g_enc.fit_y1=y;
+#else
+    y=x;
+#endif
+    if (!(y>=-100.0f && y<=100.0f)) { g_enc.fit_on=0u; Fit_ResetHistory(); return; }
+    g_enc.fit_delta = y>40.0f?40.0f:(y< -40.0f?-40.0f:y);
+}
+
 void Enc_Update(void)
 {
     int32_t d = 0;
@@ -462,6 +498,7 @@ void Enc_Update(void)
     g_enc.rpm = rpm;
 #endif
 
+    if (g_enc.fit_ready) Fit_Update();
     /* ---- ⑤ 2 ms 累计增量（标定判方向用） ---- */
     s_ed_acc += d;
     if (++s_ed_cnt >= ENC_DELTA_WIN)
@@ -551,6 +588,7 @@ void Enc_MechFiltered_Reset(void)
  * ==========================================================================*/
 void Enc_Reset(void)
 {
+    Fit_ResetHistory();
     s_rpm_ok    = 0.0f;
     s_rpm_init  = 0u;
     s_rpm_run   = 0u;

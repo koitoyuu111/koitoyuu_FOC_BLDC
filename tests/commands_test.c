@@ -178,7 +178,7 @@ int main(void)
     cmd(0x07, 0); cmd(0x20, 2); cmd(0x21, -2);
     assert(M0_Param.Id_tgt == CUR_TGT_MAX_A && M0_Param.Iq_tgt == -CUR_TGT_MAX_A);
     cmd(CMD_VOFA_GRP, 8); assert(M0_Param.vofa_grp == VOFA_GRP_IDENTIFY);
-    cmd(CMD_VOFA_GRP, 99); assert(M0_Param.vofa_grp == VOFA_GRP_COMPARE);
+    cmd(CMD_VOFA_GRP, 99); assert(M0_Param.vofa_grp == VOFA_GRP_ENCFIT);
     cmd(CMD_VOFA_GRP, 9); assert(M0_Param.vofa_grp == VOFA_GRP_COMPARE);
     {
         struct Moto_Param old=M0_Param;
@@ -271,7 +271,7 @@ int main(void)
         v[0]=5;v[1]=0.25f;v[2]=0.001f;v[10]=480;v[24]=24;
         Tune_Apply(v);
         cmd(0x70,128);
-        assert(!strncmp(reply,"\n@4310,1,254,0,30202,",21));
+        assert(!strncmp(reply,"\n@4310,1,254,0,30300,",21));
         puts(reply);
         tag=Tune_Tag(v);
         cmd(0x71,(float)tag);
@@ -334,6 +334,37 @@ int main(void)
             puts("PASS 3.0 migration, reserved fields, explicit commit and power loss");
         }
         puts("PASS RAM staging, range, stop, expiry, durable slots, interrupted flash, CRC fallback");
+    }
+    {
+        float cf[4]={.21f,-.2f,.005f,.07f};
+        uint32_t tag=Fit_Tag(cf), old=tune_seq;
+        M0_Param.State=moto_Stop; M0_Param.enc_dir=1; M0_Param.calib_ok=1;
+        cmd(0x78,tag);
+        for(int j=0;j<4;j++)cmd(0x79+j,cf[j]);
+        cmd(0x7d,tag^0x3510au);
+        assert(!fit_error && g_enc.fit_ready && !g_enc.fit_on && !fit_page);
+        cmd(0x7e,1);assert(g_enc.fit_on);
+        M0_Param.State=moto_Start;cmd(0x7e,3);assert(fit_error && g_enc.fit_on);
+        M0_Param.State=moto_Stop;
+        cmd(0x7f,tag^0x571abcu);assert(!fit_page);
+        cmd(0x7e,4);cmd(0x7f,tag^0x571abcu);assert(fit_page==59&&Fit_Match());
+        cmd(0x7e,3);assert(!g_enc.fit_ready);
+        tune_fail=1;cmd(0x7e,4);cmd(0x7f,Fit_Tag(fit_ram)^0x571abcu);assert(fit_error==4);
+        tune_fail=0;Fit_Load();assert(g_enc.fit_ready&&!g_enc.fit_on && Fit_Tag(fit_ram)==tag);
+        cmd(0x78,tag);ticks+=2001;cmd(0x79,.1);assert(fit_error==2);
+        cmd(0x7e,3);cmd(0x7e,4);cmd(0x7f,Fit_Tag(fit_ram)^0x571abcu);
+        Fit_Load();assert(!g_enc.fit_ready&&fit_page==60 && tune_seq==old);
+        fit_sim[1].crc^=1;Fit_Load();assert(g_enc.fit_ready&&fit_page==59);
+        assert(!Fit_Valid((float[]){.6f,.6f,0,0}));
+        M0_Param.enc_dir=-1;Fit_Load();assert(!g_enc.fit_ready);
+        cmd(0xa0,23089);assert(!M0_Param.sweep_tick);
+        M0_Param.State=moto_Start;M0_Param.Mode=Speed_Mode;M0_Param.spd_en=1;
+        M0_Param.vofa_grp=3;M0_Param.spd_target_rpm=400;M0_Param.cur_ang_src=CUR_ANG_ENC;
+        M0_Param.cog_en=M0_Param.cog_cal=M0_Param.ang_on=0;healthy=1;
+        M0_Param.sweep_stable=0;cmd(0xa0,23089);assert(!M0_Param.sweep_tick);
+        M0_Param.sweep_stable=5000;cmd(0xa0,23089);assert(M0_Param.sweep_tick==1);
+        cmd(0xa0,0);assert(!M0_Param.sweep_tick && !M0_Param.sweep_stable);
+        puts("PASS encoder RAM / switch / stop guard / reload / dual-page CRC recovery");
     }
     puts("PASS: protocol, split frames, overflow, stop priority, command gates, query, calibration");
     return 0;

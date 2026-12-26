@@ -796,6 +796,24 @@ void Moto_VOFA_BuildFrame(float *ch)
         break;
 
     /* ── 组8：参数辨识模式（0x5D 在线 Rs/Ls/编码器辨识）── */
+    case VOFA_GRP_ENCFIT:
+    {
+        uint8_t ready = (uint8_t)(g_enc.fit_ready && g_enc.fit_dir == M0_Param.enc_dir);
+        float e = ready ? g_enc.fit_error : 0.0f;
+        ch[0] = M0_Param.spd_target_rpm;
+        ch[1] = th_enc;
+        ch[2] = foc_wrap_2pi(th_enc-e);
+        ch[3] = g_enc.rpm_raw * M0_Param.enc_dir;
+        ch[4] = rpm_dir;
+        ch[5] = rpm_dir - (ready ? g_enc.fit_delta : 0.0f);
+        ch[6] = e * (180.0f / 3.14159265f);
+        ch[7] = M0_Param.Iq;
+        ch[8] = (float)(ready && g_enc.fit_on);
+        ch[9] = (float)M0_Param.Mode;
+        ch[10] = (float)M0_Param.State;
+        ch[11] = (float)g_enc.raw;
+        break;
+    }
     case VOFA_GRP_COMPARE:
         ch[0]  = M0_Param.spd_target_rpm;
         ch[1]  = rpm_dir;
@@ -854,6 +872,7 @@ void Moto_Set_State(enum Moto_State x)
     {
         enum Moto_State previous = M0_Param.State;
         M0_Param.State = moto_Stop;
+        M0_Param.sweep_tick = M0_Param.sweep_stable = 0;
         PWM_Set_CCR_A(0);
         PWM_Set_CCR_B(0);
         PWM_Set_CCR_C(0);

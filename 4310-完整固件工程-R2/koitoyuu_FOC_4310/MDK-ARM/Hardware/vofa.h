@@ -71,7 +71,7 @@ enum VOFA_CmdId
     CMD_IQ_TGT          = 0x21,     /* Iq 目标 A */
 
     CMD_ENC_EN          = 0x30,     /* 编码器使能 >=0.5 开 */
-    CMD_VOFA_GRP        = 0x31,     /* 显示组 0=VF 1=IF 2=电流 3=速度 4=位置 5=无感 6=校准 7=齿槽 8=参数辨识 9=齿槽对照 */
+    CMD_VOFA_GRP        = 0x31,     /* 显示组 0=VF 1=IF 2=电流 3=速度 4=位置 5=无感 6=校准 7=齿槽 8=参数辨识 9=齿槽对照 10=编码器诊断 */
     CMD_SPD_EN          = 0x32,     /* 速度外环开关 */
     CMD_ENC_WIN         = 0x33,     /* 转速低通截止 Hz */
     CMD_ANG_KP          = 0x34,     /* 角度环 P: rpm/rad */
@@ -123,6 +123,7 @@ enum VOFA_CmdId
     CMD_DRIVER_REINIT   = 0x75,     /* 仅停机、无急停且参数为 1 时受控重初始化（绝不自启动电机） */
     CMD_TRACE_ARM       = 0x76,     /* 1 等待有感电流目标变化，0 取消 */
     CMD_TRACE_READ      = 0x77,     /* USB read-only */
+    /* 0x78..0x7F: stopped encoder fit transaction, status via 0x77 page 194 */
     CMD_EMERGENCY       = VOFA_ESTOP_ID      /* 急停 */
 };
 

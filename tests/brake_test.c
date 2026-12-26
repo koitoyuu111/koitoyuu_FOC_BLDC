@@ -22,6 +22,21 @@ static void init(float rpm) {
     g_enc.rpm=rpm;
 }
 int main(void) {
+    init(400);
+    M0_Param.State=moto_Start;M0_Param.spd_en=1;M0_Param.calib_ok=1;
+    M0_Param.vofa_grp=3;M0_Param.spd_target_rpm=400;
+    for(int i=0;i<10000;i++)Moto_Speed_Loop();
+    assert(M0_Param.sweep_stable==5000);
+    M0_Param.sweep_tick=1;
+    for(int i=0;i<560000;i++){
+        Moto_Speed_Loop();
+        assert(M0_Param.spd_ref>=380 && M0_Param.spd_ref<=420);
+        if(i==1000)assert(M0_Param.sweep_tick>1);
+        if(i<559998)assert(M0_Param.sweep_tick);
+    }
+    assert(!M0_Param.sweep_tick && M0_Param.spd_ref==400);
+    M0_Param.sweep_tick=1;M0_Param.vofa_grp=10;Moto_Speed_Loop();
+    assert(!M0_Param.sweep_tick);
     for(int sign=-1;sign<=1;sign+=2) {
         for(int mode=0;mode<4;mode++) {
             init(sign*900);

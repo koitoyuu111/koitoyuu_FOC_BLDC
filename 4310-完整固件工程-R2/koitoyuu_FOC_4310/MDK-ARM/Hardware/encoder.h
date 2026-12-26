@@ -53,6 +53,12 @@ typedef struct
     volatile uint32_t glitch;       /* 累计拦下的野值拍数 */
     volatile uint32_t timeout;      /* SPI/DMA 超时或传输错误 */
     volatile uint32_t losses;       /* 反馈从有效转为失效的累计次数 */
+    /* Separate path for directed mechanical speed. The commutation angle never uses it. */
+    volatile uint8_t fit_ready, fit_on, fit_count;
+    volatile int8_t fit_dir;
+    volatile float fit_error, fit_delta;
+    int16_t fit_lut[257]; /* microradians, periodic endpoint */
+    float fit_history[6], fit_x1, fit_x2, fit_y1, fit_y2;
 } Enc_Data_t;
 
 extern Enc_Data_t g_enc;

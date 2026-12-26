@@ -18,10 +18,15 @@ void Moto_Speed_PI(float spd_ref)
     const float Ts_spd = M0_Param.Ts * (float)SPD_LOOP_DIV;   /* 外环周期 100µs (10 kHz) */
 
     /* 测速源跟着角度源走 —— 有感侧乘 enc_dir 与电角度正方向对齐，防止 enc_dir=-1 时正反馈 */
-    const float n_fb = (M0_Param.cur_ang_src == CUR_ANG_SMO)
+    float n_fb = (M0_Param.cur_ang_src == CUR_ANG_SMO)
                            ? SMO.n_rpm
                            : (g_enc.rpm * M0_Param.enc_dir);
 
+    if (g_enc.fit_on && g_enc.fit_ready && g_enc.fit_dir == M0_Param.enc_dir &&
+        M0_Param.Mode == Speed_Mode && M0_Param.cur_ang_src == CUR_ANG_ENC &&
+        !M0_Param.cog_cal && !M0_Param.ang_on && M0_Param.calib_ok) {
+        n_fb -= g_enc.fit_delta;
+    }
     float kp = M0_Param.spd_kp;
     float ki = M0_Param.spd_ki;
     float iq_max = M0_Param.spd_iq_max;      /* 有感：用全局设定（默认 ±1.2 A） */
@@ -143,6 +148,14 @@ void Moto_Speed_PI(float spd_ref)
 /* @brief 速度环（Speed_Mode 专用，架构重构） */
 void Moto_Speed_Loop(void)
 {
+    if (M0_Param.sweep_tick || M0_Param.sweep_stable) {
+        if (!M0_Param.spd_en || M0_Param.Mode!=Speed_Mode || M0_Param.State!=moto_Start ||
+            M0_Param.cur_ang_src!=CUR_ANG_ENC || M0_Param.spd_target_rpm!=400.0f ||
+            M0_Param.vofa_grp!=VOFA_GRP_SPD || M0_Param.cog_en || M0_Param.ang_on ||
+            M0_Param.cog_cal || !M0_Param.calib_ok) {
+            M0_Param.sweep_tick=M0_Param.sweep_stable=0;
+        }
+    }
     /* 外环降频：速度环/角度环跑 10 kHz，电流环仍然每拍 20 kHz */
     if (++g_spd_div < SPD_LOOP_DIV)
     {
@@ -223,5 +236,28 @@ void Moto_Speed_Loop(void)
     }
 
     M0_Param.ang_err = ang_e;
+    /* 10 kHz reference injection: 1.8 s tone, 0.2 s quiet. 14 bins, always finite. */
+    if(M0_Param.sweep_tick){
+        static const uint8_t freq[]={10,20,30,40,50,60,66,70,74,80,90,100,120,140};
+        uint32_t tick=M0_Param.sweep_tick-1u, bin=tick/20000u, local=tick%20000u;
+        M0_Param.sweep_stable=0;
+        if(bin>=sizeof(freq) || spd_ref!=400.0f || M0_Param.ang_on ||
+           !(fabsf(g_enc.rpm*M0_Param.enc_dir-400.0f)<80.0f) ||
+           fabsf(M0_Param.Iq_tgt)>=.95f*M0_Param.spd_iq_max){
+            M0_Param.sweep_tick=0;
+        }else{
+            /* End every tone at zero. At 66/74 Hz use a whole 1.75+ s of periods. */
+            uint32_t phase=local*freq[bin];
+            uint32_t cycles=(18000u*freq[bin])/10000u;
+            if(phase<cycles*10000u)
+                spd_ref+=20.0f*sinf((float)(phase%10000u)*(_2PI/10000.0f));
+            M0_Param.sweep_tick=(tick+1u>=sizeof(freq)*20000u)?0u:tick+2u;
+        }
+    }else if(M0_Param.State==moto_Start && M0_Param.Mode==Speed_Mode &&
+             M0_Param.cur_ang_src==CUR_ANG_ENC && M0_Param.spd_target_rpm==400.0f &&
+             M0_Param.vofa_grp==VOFA_GRP_SPD && !M0_Param.cog_en && !M0_Param.cog_cal &&
+             !M0_Param.ang_on && M0_Param.calib_ok && fabsf(g_enc.rpm*M0_Param.enc_dir-400)<30.0f){
+        if(M0_Param.sweep_stable<5000u)++M0_Param.sweep_stable;
+    }else M0_Param.sweep_stable=0;
     Moto_Speed_PI(spd_ref);
 }

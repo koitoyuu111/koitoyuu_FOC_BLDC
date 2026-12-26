@@ -240,6 +240,7 @@ static inline float ADC_To_Ampere(float offset, uint32_t raw)
 #define VOFA_GRP_SL             (5u)    /* IF→SMO 无感速度环：观测角/角差/n̂/实测/E_mag/pll_err/锁定质量/重捕获/对齐量/斜坡目标 */
 #define VOFA_GRP_CALIB          (6u)    /* 校准模式：theta_off/enc_dir/有效/结果/机械角/命令角/角差/Id/Iq/Kp/模式 */
 #define VOFA_GRP_COG            (7u)    /* 齿槽标定：状态/坏bin/实时电流/峰值/补偿/bin/已采/表项/角误差/转速/Iq/垫底 */
+#define VOFA_GRP_ENCFIT         (10u)
 #define VOFA_GRP_COMPARE        (9u)    /* 齿槽对照与编码器阶次分析 */
 #define VOFA_GRP_IDENTIFY       (8u)    /* 参数辨识：阶段/结果/Id/Iq/Ud/Uq/Rs/Ls(mH)/V1/V2/稳态基准/电感计数 */
 
@@ -332,6 +333,8 @@ struct Moto_Param
     __IO float    spd_beta;         /* 速度环 2-DOF 设定值比例权重 0~1 */
     float         spd_ref_f;        /* 速度环设定值滤波内部状态 rpm */
     __IO float    spd_integ;        /* 速度环积分累加 A */
+    __IO uint32_t sweep_tick;
+    __IO uint16_t sweep_stable;
     __IO float    spd_target_rpm;   /* 速度目标 rpm（独立字段，不复用 Iq_tgt） */
     __IO float    spd_iq_max;       /* 速度环输出钳位 A */
 
