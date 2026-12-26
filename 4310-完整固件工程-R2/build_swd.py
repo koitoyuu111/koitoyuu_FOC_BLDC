@@ -3,7 +3,7 @@ from pathlib import Path
 import argparse
 import hashlib
 import os
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, NamedTemporaryFile
 import subprocess
 import struct
 import zlib
@@ -107,7 +107,14 @@ def build(uv4, merge_only=False):
         sums = "".join(hashlib.sha256((stage/n).read_bytes()).hexdigest()+"  "+n+"\n" for n in IMAGES)
         (stage/"HEX-SHA256.txt").write_text(sums, encoding="ascii")
         for name in (*IMAGES, "HEX-SHA256.txt"):
-            (stage/name).replace(ROOT/name)
+            # Write beside the destination to inherit its normal Windows ACL.
+            with NamedTemporaryFile(dir=ROOT, delete=False) as out:
+                pending = Path(out.name)
+                out.write((stage/name).read_bytes())
+            try:
+                pending.replace(ROOT/name)
+            finally:
+                pending.unlink(missing_ok=True)
     print(f"Verified output in {ROOT}")
 
 

@@ -7,7 +7,7 @@ import re
 import struct
 import subprocess
 import sys
-from tempfile import TemporaryDirectory
+from tempfile import TemporaryDirectory, NamedTemporaryFile
 from zipfile import ZipFile, ZIP_DEFLATED
 
 ROOT = Path(__file__).resolve().parent
@@ -87,7 +87,14 @@ def main():
         if check_tree() != commit:
             sys.exit("Branch changed during build. Release cancelled.")
         for name in (*names, "SHA256SUMS.txt"):
-            (stage/name).replace(OUT/name)
+            # Write beside the destination to inherit its normal Windows ACL.
+            with NamedTemporaryFile(dir=OUT, delete=False) as out:
+                pending = Path(out.name)
+                out.write((stage/name).read_bytes())
+            try:
+                pending.replace(OUT/name)
+            finally:
+                pending.unlink(missing_ok=True)
         print(summary, OUT)
 
 
