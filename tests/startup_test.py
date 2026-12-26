@@ -16,8 +16,9 @@ with TemporaryDirectory() as name:
     first = app.index("#define APP_HB_FRAME_PERIOD_MS")
     last = app.index("\n}", app.index("static void App_HeartbeatAndRecoveryPoll(",first))
     (tmp/"heartbeat.inc").write_text(app[first:last+2],encoding="utf8")
-    exe = tmp / ("boot.exe" if os.name == "nt" else "boot")
-    for flags in ([], ["-DSTSPIN_CONFIG_VCC_12V=1"]):
+    # Windows may briefly keep a just-executed image locked.
+    for variant, flags in enumerate(([], ["-DSTSPIN_CONFIG_VCC_12V=1"])):
+        exe = tmp / (f"boot-{variant}" + (".exe" if os.name == "nt" else ""))
         subprocess.run([os.environ.get("CC","gcc"),"-std=c11","-Wall","-Werror","-O2",*flags,
                         "-I",str(tmp),"-I",str(hw),"-I",str(user),"-I",str(boot/"Inc"),"-I",str(boot/"Src"),
                         str(Path(__file__).with_suffix(".c")),"-o",str(exe)],check=True)
