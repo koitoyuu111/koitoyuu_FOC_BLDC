@@ -54,7 +54,12 @@ void Moto_Set_Mode(enum Moto_Mode x)
 }
 uint8_t Moto_CurrentOffsetReady(void) { return offset_ready; }
 uint8_t Moto_ConfirmStopped(void) { return M0_Param.State == moto_Stop; }
-void Moto_Current_Reset(void) {}
+static uint8_t damping,valid_cog;
+uint8_t Cog_IsValid(void){return valid_cog;}
+uint8_t Moto_Current_SetDamping(uint8_t x){damping=x;return 1;}
+uint8_t Moto_Current_GetDamping(void){return damping;}
+#include "moto_trace.inc"
+void Moto_Current_Reset(void) {Trace_Interrupted();}
 void Moto_Current_ClearInteg(void) {}
 void Moto_Current_SetBandwidth(float hz) {}
 void Moto_OpenLoop_Reset(void) {}
@@ -173,7 +178,55 @@ int main(void)
     cmd(0x07, 0); cmd(0x20, 2); cmd(0x21, -2);
     assert(M0_Param.Id_tgt == CUR_TGT_MAX_A && M0_Param.Iq_tgt == -CUR_TGT_MAX_A);
     cmd(CMD_VOFA_GRP, 8); assert(M0_Param.vofa_grp == VOFA_GRP_IDENTIFY);
-    cmd(CMD_VOFA_GRP, 99); assert(M0_Param.vofa_grp == VOFA_GRP_IDENTIFY);
+    cmd(CMD_VOFA_GRP, 99); assert(M0_Param.vofa_grp == VOFA_GRP_COMPARE);
+    cmd(CMD_VOFA_GRP, 9); assert(M0_Param.vofa_grp == VOFA_GRP_COMPARE);
+    {
+        struct Moto_Param old=M0_Param;
+        M0_Param.State=moto_Stop; M0_Param.calib_ok=1;
+        cmd(CMD_COG_EN,1); assert(!M0_Param.cog_en);
+        valid_cog=1;
+        cmd(CMD_COG_EN,0.7f); assert(!M0_Param.cog_en);
+        cmd(CMD_COG_EN,1); assert(M0_Param.cog_en);
+        cmd(CMD_COG_EN,0); assert(!M0_Param.cog_en);
+        cmd(CMD_CUR_DAMPING,1); assert(damping);
+        M0_Param.Mode=Current_Mode; M0_Param.cur_ang_src=CUR_ANG_ENC;
+        cmd(CMD_TRACE_ARM,1); assert(s_trace_state==TRACE_IDLE);
+        M0_Param.State=moto_Start;
+        cmd(CMD_CUR_DAMPING,0); assert(damping);
+        cmd(CMD_TRACE_ARM,1); assert(s_trace_state==TRACE_ARMED);
+        for(int i=0;i<400;i++)Trace_Sample((float)i,0);
+        M0_Param.Id_tgt+=0.5f;
+        for(int i=400;i<560;i++)Trace_Sample((float)i,1);
+        assert(s_trace_state==TRACE_READY);
+        {
+            uint32_t words[13]={0};
+            damping=0;M0_Param.cog_en=1;
+            assert(Trace_Page(193,words) && words[8]==1 && words[4]==TRACE_READY);
+            assert(Trace_Page(0,words) && words[8]==2 && words[5]==192);
+            assert(!Trace_Page(194,words));
+            M0_Param.cog_en=0;
+        }
+        cmd(CMD_TRACE_READ,256); puts(reply);
+        cmd(CMD_TRACE_READ,257); puts(reply);
+        cmd(CMD_TRACE_READ,448); puts(reply);
+        cmd(CMD_TRACE_ARM,0);assert(s_trace_state==TRACE_IDLE);
+        assert(!Trace_Page(1,(uint32_t[13]){0}));
+        Trace_Arm(1);
+        M0_Param.Iq_tgt=0;
+        Trace_Sample(0,1);
+        assert(s_trace_state==TRACE_ACTIVE);
+        Moto_Current_Reset();
+        assert(s_trace_state==TRACE_ABORT);
+        assert(!Trace_Page(1,(uint32_t[13]){0}));
+        Trace_Arm(1);
+        M0_Param.Iq_tgt=-0.1f;
+        for(int i=0;i<192;i++)Trace_Sample(0,1);
+        assert(s_trace_state==TRACE_READY && trace_pre==0);
+        Moto_Current_Reset();
+        assert(s_trace_state==TRACE_READY);
+        Trace_Arm(0);
+        M0_Param=old;
+    }
     cmd(CMD_VOFA_GRP, 3); assert(M0_Param.vofa_grp == VOFA_GRP_SPD);
     healthy = 0; cmd(0x01, 0); assert(Moto_ConfirmStopped());
     healthy = 1; offset_ready = 0; cmd(0x01, 0); assert(Moto_ConfirmStopped());
@@ -218,7 +271,7 @@ int main(void)
         v[0]=5;v[1]=0.25f;v[2]=0.001f;v[10]=480;v[24]=24;
         Tune_Apply(v);
         cmd(0x70,128);
-        assert(!strncmp(reply,"\n@4310,1,254,0,30100,",21));
+        assert(!strncmp(reply,"\n@4310,1,254,0,30202,",21));
         puts(reply);
         tag=Tune_Tag(v);
         cmd(0x71,(float)tag);

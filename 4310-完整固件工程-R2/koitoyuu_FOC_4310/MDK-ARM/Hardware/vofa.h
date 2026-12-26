@@ -71,7 +71,7 @@ enum VOFA_CmdId
     CMD_IQ_TGT          = 0x21,     /* Iq 目标 A */
 
     CMD_ENC_EN          = 0x30,     /* 编码器使能 >=0.5 开 */
-    CMD_VOFA_GRP        = 0x31,     /* 显示组 0=VF 1=IF 2=电流 3=速度 4=位置 5=无感 6=校准 7=齿槽 8=参数辨识 */
+    CMD_VOFA_GRP        = 0x31,     /* 显示组 0=VF 1=IF 2=电流 3=速度 4=位置 5=无感 6=校准 7=齿槽 8=参数辨识 9=齿槽对照 */
     CMD_SPD_EN          = 0x32,     /* 速度外环开关 */
     CMD_ENC_WIN         = 0x33,     /* 转速低通截止 Hz */
     CMD_ANG_KP          = 0x34,     /* 角度环 P: rpm/rad */
@@ -86,6 +86,7 @@ enum VOFA_CmdId
     CMD_CUR_ANG         = 0x42,     /* 角度源 0=开环积分 1=编码器 */
     CMD_CUR_RESET       = 0x43,     /* 清电流环积分 */
     CMD_CUR_BW          = 0x44,     /* 电流环带宽 Hz */
+    CMD_CUR_DAMPING     = 0x45,     /* 停机设置电流参考平滑 */
     CMD_SPD_KP          = 0x46,     /* 速度环 P: A/rpm */
     CMD_SPD_KI          = 0x47,     /* 速度环 I: A/(rpm·s) */
 
@@ -120,6 +121,8 @@ enum VOFA_CmdId
     CMD_STATUS_QUERY    = 0x6E,     /* USB 应答含查询号、模式与实际状态 */
     CMD_HW_QUERY        = 0x6F,     /* 只读硬件状态，不切组，不清锁存 */
     CMD_DRIVER_REINIT   = 0x75,     /* 仅停机、无急停且参数为 1 时受控重初始化（绝不自启动电机） */
+    CMD_TRACE_ARM       = 0x76,     /* 1 等待有感电流目标变化，0 取消 */
+    CMD_TRACE_READ      = 0x77,     /* USB read-only */
     CMD_EMERGENCY       = VOFA_ESTOP_ID      /* 急停 */
 };
 

@@ -1,4 +1,4 @@
-/* 4310 App 3.1.0. Included by vofa_cmd.c, foreground only. No target, mode,
+/* 4310 App 3.2.1. Included by vofa_cmd.c, foreground only. No target, mode,
  * enable command or calibration record belongs to the tuning flash bank. */
 #include <string.h>
 #define TUNE_VERSION 30100u
@@ -200,12 +200,26 @@ static uint8_t Tune_Stopped(void)
         !M0_Param.smo_cal_on && !Vofa_ProtoStopPending();
 }
 
+static void Reply_Words(uint32_t *f)
+{
+    uint32_t i;
+    uint8_t msg[152]="\n@4310,", n=7;
+    f[12]=Tune_Crc(f,48);
+    for(i=0;i<13;i++) {
+        uint32_t div=1000000000u;
+        if(i) msg[n++]=',';
+        while(div>1 && div>f[i]) div/=10;
+        for(;div;div/=10) {msg[n++]=(uint8_t)('0'+f[i]/div); f[i]%=div;}
+    }
+    msg[n++]='\n';
+    (void)CommUsb_Tx(msg,n);
+}
+
 /* 0x70 requests a page of five IEEE-754 words. Page zero latches a snapshot.
  * 127 is a staging barrier. Status and parameter responses use separate types. */
 static void Tune_Reply(uint32_t request)
 {
     uint32_t f[13]={0}, i, pos=(request&127u)*5u;
-    uint8_t msg[152]="\n@4310,", n=7;
     if (!(request>>7)) return;
     if (!pos) {
         tune_snapshot=request>>7;
@@ -217,20 +231,12 @@ static void Tune_Reply(uint32_t request)
     f[0]=request>>7;
     f[1]=254;
     f[2]=request&127u;
-    f[3]=TUNE_VERSION;
+    f[3]=30202u;  /* App version. Flash layout stays 30100. */
     f[4]=tune_flags | ((uint32_t)tune_code<<8) | ((uint32_t)tune_tx<<16);
     f[5]=tune_seq;
     f[6]=TUNE_TOTAL;
     for (i=0;i<5 && pos+i<TUNE_TOTAL;i++) memcpy(&f[7+i],&tune_view[pos+i],4);
-    f[12]=Tune_Crc(f,48);
-    for(i=0;i<13;i++) {
-        uint32_t div=1000000000u;
-        if(i) msg[n++]=',';
-        while(div>1 && div>f[i]) div/=10;
-        for(;div;div/=10) {msg[n++]=(uint8_t)('0'+f[i]/div); f[i]%=div;}
-    }
-    msg[n++]='\n';
-    (void)CommUsb_Tx(msg,n);
+    Reply_Words(f);
 }
 
 static uint8_t Tune_Dispatch(uint8_t id,float val)

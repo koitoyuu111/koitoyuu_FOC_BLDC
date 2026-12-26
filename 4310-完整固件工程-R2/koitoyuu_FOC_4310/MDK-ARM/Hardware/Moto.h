@@ -190,6 +190,10 @@ static inline float ADC_To_Ampere(float offset, uint32_t raw)
 
 #define SPD_KP_DEF              (0.003000f) /* 速度环 P：A/rpm（实测 J≈1.8e-5 下穿越 ≈55 Hz） */
 #define SPD_KI_DEF              (0.1600f)   /* 速度环 I：A/(rpm·s)（零点 ≈8.5 Hz） */
+/* 10 kHz 速度 PI 每拍反算系数。设为 0.25f 可复现 3.2.1 的制动。 */
+#ifndef SPD_ZERO_BRAKE_AW
+#define SPD_ZERO_BRAKE_AW      (0.06f)
+#endif
 #define SPD_BETA_DEF            (0.85f)     /* 2-DOF PI 设定值比例权重（压阶跃超调至 <2%） */
 
 #define ANG_EN_DEF          (0u)        /* 角度环默认关闭（纯速度环低速） */
@@ -215,8 +219,7 @@ static inline float ADC_To_Ampere(float offset, uint32_t raw)
 #define POS_LOOP_DIV        (20u)       /* 位置外环分频：20kHz/20 = 1 kHz */
 
 #define COG_ENABLE          (1)         /* 抗齿槽补偿总开关（标定 0x38 / 开关 0x37 / 擦除 0x39） */
-#define COG_FADE_RPM        (40.0f)     /* 齿槽前馈平滑淡出起始转速 rpm（40~50 rpm 线性退到 0） */
-#define COG_MAX_RPM         (50.0f)     /* 齿槽前馈关闭转速 rpm（≥50 rpm 归零） */
+#define COG_RAMP_TICKS      (200u)      /* 20 kHz 下手动开关过渡 10 ms */
 
 #define CUR_LPF_EN          (0)         /* 电流反馈二阶低通开关（高带宽让路，关） */
 #define CUR_LPF_FC          (1500.0f)   /* 截止频率 Hz */
@@ -228,7 +231,7 @@ static inline float ADC_To_Ampere(float offset, uint32_t raw)
 
 
 
-/* VOFA 显示组：按子系统分类，12 通道/组，0x31 发 0~8 切换 */
+/* VOFA 显示组：按子系统分类，12 通道/组，0x31 发 0~9 切换 */
 #define VOFA_GRP_VF             (0u)    /* V/F 开环：电频率/设定转速/实测/wt/三相电流/Id/Iq/Uq/|U|/阶段 */
 #define VOFA_GRP_IF             (1u)    /* I/F 开环：目标转速/实测/if_iq/Iq/Id/wt/编码器角/E_mag/n̂/|U|/升频 */
 #define VOFA_GRP_CUR            (2u)    /* 电流环整定：Id/Iq/Id_tgt/Iq_tgt/Ud/Uq/|U|/Kp/Ki/三相电流 */
@@ -237,6 +240,7 @@ static inline float ADC_To_Ampere(float offset, uint32_t raw)
 #define VOFA_GRP_SL             (5u)    /* IF→SMO 无感速度环：观测角/角差/n̂/实测/E_mag/pll_err/锁定质量/重捕获/对齐量/斜坡目标 */
 #define VOFA_GRP_CALIB          (6u)    /* 校准模式：theta_off/enc_dir/有效/结果/机械角/命令角/角差/Id/Iq/Kp/模式 */
 #define VOFA_GRP_COG            (7u)    /* 齿槽标定：状态/坏bin/实时电流/峰值/补偿/bin/已采/表项/角误差/转速/Iq/垫底 */
+#define VOFA_GRP_COMPARE        (9u)    /* 齿槽对照与编码器阶次分析 */
 #define VOFA_GRP_IDENTIFY       (8u)    /* 参数辨识：阶段/结果/Id/Iq/Ud/Uq/Rs/Ls(mH)/V1/V2/稳态基准/电感计数 */
 
 #define OL_ENC_EN               (1)     /* 上电默认读编码器；没接就置 0 */
@@ -358,6 +362,7 @@ struct Moto_Param
     __IO uint8_t  cog_cal;          /* 1 = 齿槽标定中（此时不加补偿） */
     __IO float    cog_hold_iq;      /* 标定期间 Iq 下限 A（0 = 不垫底） */
     __IO uint8_t  cog_spin;         /* 齿槽标定方式：1 = 匀速转扫描 */
+    float         iq_applied_ref;   /* 矢量限幅后 PI 实际使用的 q 轴目标 */
     float         cog_comp;         /* 本拍加出的补偿电流 A */
 
     /**** 电流采样缓存（只 A/B 两相，C 相算出）****/

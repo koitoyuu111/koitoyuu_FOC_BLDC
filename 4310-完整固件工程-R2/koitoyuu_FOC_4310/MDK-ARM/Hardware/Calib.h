@@ -60,8 +60,6 @@ typedef struct
 /* 相位超前校正：450 Hz 电流环 + 1.5 拍 PWM 等效延迟 ≈0.42 ms */
 #define COG_COMP_ADVANCE    (1)             /* 1 = 启用相位超前校正 */
 #define COG_COMP_DELAY_S    (0.00042f)      /* s Iq→转矩等效延迟（450 Hz 电流环匹配值） */
-#define COG_FADE_START_RPM  (120.0f)        /* rpm 超过此转速开始平滑淡出（避开 168 次齿槽超电流环带宽区） */
-#define COG_FADE_END_RPM    (220.0f)        /* rpm 超过此转速完全淡出为 0 */
 #define COG_MEAN_LSB_A      (0.0001f)       /* A 正转均值缓存 1 LSB = 0.1 mA（±3.27 A 不溢出） */
 
 /* 有感闭环连续扫描法参数 */

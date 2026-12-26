@@ -141,6 +141,13 @@ static void test_coverage(void)
 int main(void)
 {
     test_tracking();
+    g_cog.lsb_a = 0.001f;
+    for (int bin=0;bin<COG_N;++bin) g_cog.tab[bin]=25;
+    for (int speed=-800;speed<=800;speed+=5) {
+        g_enc.rpm=(float)speed;
+        assert(fabsf(Cog_Comp()-0.025f)<0.000001f);
+    }
+    g_enc.rpm=0;
     test_coverage();
     return 0;
 }

@@ -6,6 +6,7 @@
  */
 
 #include "Moto_Task.h"
+#include "moto_damping.h"
 #include "Calib.h"
 #include "SMO.h"
 #include "vofa.h"
@@ -26,8 +27,26 @@ static uint8_t s_feedback_valid;
 static float s_u_al_prev, s_u_be_prev;
 
 /* 目标电流斜坡后的实际值（复位时清零，见 Moto_Current_Reset） */
+#include "moto_trace.inc"
+static uint16_t s_cog_ticks;
 static float s_id_ref = 0.0f;
 static float s_iq_ref = 0.0f;
+
+/* 仅用于有感力矩模式的给定阶跃实验，默认旁路。独立状态保留原斜坡限速。 */
+static volatile uint8_t s_damping_enabled;
+static float s_id_smooth, s_iq_smooth;
+
+uint8_t Moto_Current_SetDamping(uint8_t enabled)
+{
+    if ((enabled > 1u) || (M0_Param.State != moto_Stop)) { return 0u; }
+    s_damping_enabled = enabled;
+    return 1u;
+}
+
+uint8_t Moto_Current_GetDamping(void)
+{
+    return s_damping_enabled;
+}
 
 /* 电角度低通：可变截止频率一阶低通，fc 正比于转速（ANG_LPF_K_PER_RPM） */
 #define ANG_LPF_EN          (1)         /*恢复为 1 —— 关它是错的 */
@@ -116,6 +135,9 @@ void Moto_Current_Reset(void)
     s_feedback_valid = 0u;
     s_u_al_prev = 0.0f;
     s_u_be_prev = 0.0f;
+    s_cog_ticks = 0u;
+    M0_Param.iq_applied_ref = 0.0f;
+    Trace_Interrupted();
     M0_Param.cog_comp = 0.0f;
     M0_Param.Ud = 0.0f;
     M0_Param.Uq = 0.0f;
@@ -128,6 +150,8 @@ void Moto_Current_Reset(void)
 
     s_id_ref = 0.0f;
     s_iq_ref = 0.0f;
+    s_id_smooth = 0.0f;
+    s_iq_smooth = 0.0f;
 
     /* 角度低通状态一起复位：不清的话重新启动首拍会从上一轮的角度
      * 慢慢爬过来，前几十毫秒的 Park 角是错的。 */
@@ -299,41 +323,41 @@ void Moto_Current_Loop(void)
         s_iq_ref = Cur_Slew(s_iq_ref, iq_ref, step);
     }
 
-    /* ④b 齿槽 / 摩擦前馈：仅在 50 rpm 以下开启（40~50 rpm 线性淡出防临界抖动，≥50 rpm 归零）---- */
+    /* 仅手动切换。过渡比例按控制拍计数，与测速纹波无关。 */
 #if COG_ENABLE
-    if ((M0_Param.cog_en != 0u) && (M0_Param.cog_cal == 0u) &&
-        (M0_Param.cur_ang_src == CUR_ANG_ENC))
+    if (M0_Param.cog_cal || M0_Param.cur_ang_src != CUR_ANG_ENC ||
+        (M0_Param.Mode != Speed_Mode && M0_Param.Mode != Position_Mode &&
+         M0_Param.Mode != Current_Mode))
     {
-        const float abs_rpm = fabsf(g_enc.rpm);
-        if (abs_rpm < COG_MAX_RPM)
-        {
-            float scale = 1.0f;
-            float comp;
-            if (abs_rpm > COG_FADE_RPM)
-            {
-                scale = (COG_MAX_RPM - abs_rpm) / (COG_MAX_RPM - COG_FADE_RPM);
-            }
-            comp = Cog_Comp() * scale;
-            if (comp >  COG_MAX_COMP_A) { comp =  COG_MAX_COMP_A; }
-            if (comp < -COG_MAX_COMP_A) { comp = -COG_MAX_COMP_A; }
-            M0_Param.cog_comp = comp;
-        }
-        else
-        {
-            M0_Param.cog_comp = 0.0f;
-        }
+        s_cog_ticks = 0u;
     }
-    else
+    else if (M0_Param.cog_en)
     {
-        M0_Param.cog_comp = 0.0f;
+        if (s_cog_ticks < COG_RAMP_TICKS) ++s_cog_ticks;
     }
+    else if (s_cog_ticks) --s_cog_ticks;
+    M0_Param.cog_comp = s_cog_ticks ?
+        _myClamp(Cog_Comp(), -COG_MAX_COMP_A, COG_MAX_COMP_A) *
+        ((float)s_cog_ticks * (1.0f / COG_RAMP_TICKS)) : 0.0f;
 #endif
 
     /* ---- ⑤ d/q 各一个 PI，算出要施加的电压（只算【误差项】）----
      * q 轴的目标 = 斜坡后的值 + 齿槽前馈（前馈不走斜坡，见上）*/
     id_ref = s_id_ref;
-    iq_ref = s_iq_ref + M0_Param.cog_comp;
+    iq_ref = s_iq_ref;
+    if ((s_damping_enabled != 0u) && (M0_Param.Mode == Current_Mode) &&
+        (M0_Param.cur_ang_src == CUR_ANG_ENC))
+    {
+        /* 20 kHz 下极点 0.70，时间常数约 140 µs。仅平滑手动给定，
+         * 保留原 PI、反馈、齿槽前馈和矢量限幅。停机直接复位，无滤波尾流。 */
+        s_id_smooth += 0.30f * (id_ref - s_id_smooth);
+        s_iq_smooth += 0.30f * (iq_ref - s_iq_smooth);
+        id_ref = s_id_smooth;
+        iq_ref = s_iq_smooth;
+    }
+    iq_ref += M0_Param.cog_comp;
     Cur_LimitReference(&id_ref, &iq_ref);
+    M0_Param.iq_applied_ref = iq_ref;
     M0_Param.Ud = Cur_PI(id_ref, M0_Param.Id, M0_Param.cur_kp, M0_Param.cur_ki,
                          &M0_Param.cur_i_d, ulim);
     M0_Param.Uq = Cur_PI(iq_ref, M0_Param.Iq,
@@ -375,6 +399,8 @@ void Moto_Current_Loop(void)
 
     /* ⑥ 调制输出 + 自适应过采样 ---- */
     Moto_upDate(&M0_Param);
+    if (s_trace_state == TRACE_ARMED || s_trace_state == TRACE_ACTIVE)
+        Trace_Sample(id_ref, iq_ref);
 
     /* ⑥b SMO+PLL 观测器（接入，只观测不闭环）---- */
     if (M0_Param.smo_en != 0u)

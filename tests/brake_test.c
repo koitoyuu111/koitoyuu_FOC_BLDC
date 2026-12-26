@@ -1,0 +1,53 @@
+/* Exercise production Speed PI with a delayed current and velocity model. */
+#include <assert.h>
+#include <stdint.h>
+#include <stdio.h>
+#include <string.h>
+#define __IO volatile
+#include "moto_speed.c"
+struct Moto_Param M0_Param;
+Enc_Data_t g_enc;
+SMO_t SMO;
+uint8_t g_spd_div;
+float Enc_MechRadDir(float dir) {return 0;}
+void Moto_Current_Loop(void) {}
+static void init(float rpm) {
+    memset(&M0_Param,0,sizeof M0_Param);
+    M0_Param.Mode=Speed_Mode;
+    M0_Param.cur_ang_src=CUR_ANG_ENC;
+    M0_Param.enc_dir=1; M0_Param.Ts=0.00005f;
+    M0_Param.spd_ref_f=rpm; M0_Param.spd_beta=.85f;
+    M0_Param.spd_kp=.003f; M0_Param.spd_ki=.16f; M0_Param.spd_iq_max=1.2f;
+    M0_Param.spd_integ=copysignf(.06f,rpm);
+    g_enc.rpm=rpm;
+}
+int main(void) {
+    for(int sign=-1;sign<=1;sign+=2) {
+        for(int mode=0;mode<4;mode++) {
+            init(sign*900);
+            float ref=0;
+            if(mode==1) M0_Param.ang_on=1;
+            if(mode==2) M0_Param.cog_cal=1;
+            if(mode==3) ref=sign*100;
+            Moto_Speed_PI(ref);
+            printf("guard %d %d %.8f\n",sign,mode,M0_Param.spd_integ);
+        }
+        for(int gain=40000;gain<=140000;gain+=20000){
+            float v=sign*900, iq=sign*.06f, peak=0,reverse=0;
+            init(v);
+            int last=0;
+            for(int i=0;i<2500;i++){
+                Moto_Speed_PI(0);
+                assert(fabsf(M0_Param.Iq_tgt)<=1.2f && fabsf(M0_Param.spd_integ)<=1.2f);
+                peak=fmaxf(peak,fabsf(M0_Param.spd_integ));
+                iq+=.39f*(M0_Param.Iq_tgt-iq);
+                v+=.0001f*gain*(iq-.023f*fmaxf(-1,fminf(v/5,1))-.00004f*v);
+                g_enc.rpm+=.15f*(v-g_enc.rpm);
+                if(fabsf(g_enc.rpm)>5)last=i+1;
+                reverse=fmaxf(reverse,-sign*v);
+            }
+            assert(last<2499);
+            printf("sim %d %d %.1f %.3f %.2f\n", sign,gain,last*.1,peak,reverse);
+        }
+    }
+}

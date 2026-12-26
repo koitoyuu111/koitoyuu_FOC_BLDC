@@ -1,4 +1,5 @@
 #include "Moto.h"
+#include "moto_damping.h"
 #include "Stspin32G4.h"   /*要显示 STSPIN32G4 故障状态字节 */
 #include "Moto_Task.h"
 #include "vofa.h"
@@ -554,7 +555,7 @@ void Moto_Init(void)
     M0_Param.pos_vmax = POS_VMAX_DEF;
     M0_Param.pos_err  = 0.0f;
 
-    /* 齿槽前馈（10-08 加）：默认关，标定成功后自动开；
+    /* 齿槽前馈（10-08 加）：默认关，标定后手动开；
      * 表本身在 Calib_Load() 里从 Flash 读进来（读不到就保持无效）。 */
     M0_Param.cog_en   = 0u;
     M0_Param.cog_cal  = 0u;
@@ -572,14 +573,8 @@ void Moto_Init(void)
      * 以及"允不允许进电流环"。 */
     M0_Param.calib_ok = Calib_Load();
 
-    /* 齿槽表读到了就自动打开补偿（）。
-     * 表无效（没标过/校验不过）就保持关闭。
-     * 补偿有 0.5 A 硬钳位，坏表也不会飞车；不想要就发 0x37 0。 */
-    /*齿槽/摩擦前馈【恢复启用】（用户要求重新标定）。
-     * 11-23 曾为排查"切无感变卡"临时强制 0，后查明真凶是编码器 SPI/中断负载，
-     * 与齿槽无关 → 恢复成"Flash 有有效表就自动打开"。
-     * ⚠ 表无效（没标过/校验不过）时保持关闭，补偿有 0.5A 硬钳位，坏表不会飞车。 */
-    M0_Param.cog_en = Cog_IsValid();
+    /* 表仍从 Flash 读取，前馈仅由 0x37 显式开启。 */
+    M0_Param.cog_en = 0u;
 
     /* 编码器 SPI 初始化（补，血泪）：Enc_Init 全工程本来的唯一
      * 初始化了：SPI 不使能 → Enc_ReadRaw 永远超时返回 0 → 速度环看转速
@@ -801,6 +796,21 @@ void Moto_VOFA_BuildFrame(float *ch)
         break;
 
     /* ── 组8：参数辨识模式（0x5D 在线 Rs/Ls/编码器辨识）── */
+    case VOFA_GRP_COMPARE:
+        ch[0]  = M0_Param.spd_target_rpm;
+        ch[1]  = rpm_dir;
+        ch[2]  = th_enc;
+        ch[3]  = M0_Param.Iq_tgt;
+        ch[4]  = M0_Param.Iq;
+        ch[5]  = M0_Param.cog_comp;
+        ch[6]  = (float)M0_Param.cog_en;
+        ch[7]  = (float)Cog_IsValid();
+        ch[8]  = g_enc.rpm_raw * M0_Param.enc_dir;
+        ch[9]  = M0_Param.iq_applied_ref;
+        ch[10] = (float)Moto_Current_GetDamping();
+        ch[11] = (float)g_enc.raw;
+        break;
+
     case VOFA_GRP_IDENTIFY:
         ch[0]  = IDN_dbg_st;                /* 辨识阶段 0=RES 1=IND 2=ENC 3=DONE 4=FAIL */
         ch[1]  = (float)VOFA_CalibResult;   /* 辨识结果码 10=进行中 11=成功 12=中止 13=失败 */

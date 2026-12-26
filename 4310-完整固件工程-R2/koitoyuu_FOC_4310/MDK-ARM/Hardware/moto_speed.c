@@ -65,10 +65,19 @@ void Moto_Speed_PI(float spd_ref)
 
     float err_rpm = spd_eff - n_fb;
 
-    /* 抗积分饱和：Back-Calculation 反算退饱和，出饱和无拖尾 */
+    /* 速度阶跃至零时，过快反算会在几拍内积累与制动方向相反的电流。
+     * 仅放慢有感纯速度回零时的饱和反算。积分、输出限幅及其他模式保持原值。 */
     float iq_unsat = kp * err_rpm + M0_Param.spd_integ;
     float iq_sat   = _myClamp(iq_unsat, -iq_max, iq_max);
-    M0_Param.spd_integ += ki * Ts_spd * err_rpm + 0.25f * (iq_sat - iq_unsat);
+    float aw = 0.25f;
+    if ((iq_sat != iq_unsat) && (spd_ref == 0.0f) &&
+        (M0_Param.Mode == Speed_Mode) && (M0_Param.cur_ang_src == CUR_ANG_ENC) &&
+        (M0_Param.cog_cal == 0u) && (M0_Param.ang_on == 0u) &&
+        (iq_sat * n_fb < 0.0f))
+    {
+        aw = SPD_ZERO_BRAKE_AW;
+    }
+    M0_Param.spd_integ += ki * Ts_spd * err_rpm + aw * (iq_sat - iq_unsat);
     if (!(M0_Param.spd_integ == M0_Param.spd_integ)) { M0_Param.spd_integ = 0.0f; }
     if (M0_Param.spd_integ >  iq_max) { M0_Param.spd_integ =  iq_max; }
     if (M0_Param.spd_integ < -iq_max) { M0_Param.spd_integ = -iq_max; }

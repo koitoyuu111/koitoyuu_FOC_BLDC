@@ -18,7 +18,7 @@ if __name__ == "__main__":
     parser.add_argument("--image-dir", type=Path, help="Keil output folder with HEX and BIN")
     parser.add_argument("--firmware-only", action="store_true", help="Skip Node.js and Rust tests")
     args = parser.parse_args()
-    for suite in ("startup_test", "reinit_test", "commands_test", "control_test", "feedback_test"):
+    for suite in ("startup_test", "reinit_test", "commands_test", "control_test", "feedback_test", "damping_test", "brake_test"):
         run(sys.executable, f"tests/{suite}.py")
     if args.image_dir:
         run(sys.executable, "tests/verify_image.py", args.image_dir.resolve())

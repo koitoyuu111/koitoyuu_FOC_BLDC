@@ -1,4 +1,6 @@
 #include "vofa.h"
+#include "moto_damping.h"
+#include "moto_trace.h"
 
 #include "Moto.h"               /* M0_Param / Moto_Set_State / Moto_Set_Mode */
 #include "Moto_Task.h"          /* Moto_Calib_Restart / Moto_OpenLoop_Reset */
@@ -99,6 +101,18 @@ static void Vofa_Status(float v, uint8_t detail)
 
 void Vofa_CmdDispatch(uint8_t cmd_id, float v)
 {
+    if (cmd_id == CMD_TRACE_READ)
+    {
+        uint32_t words[13] = {0};
+        if (v >= 256.0f && v <= 16777215.0f && (float)(uint32_t)v == v)
+        {
+            words[0] = (uint32_t)v >> 8;
+            words[1] = 253u;
+            words[2] = (uint32_t)v & 255u;
+            if (Trace_Page(words[2], words)) Reply_Words(words);
+        }
+        return;
+    }
     if (Tune_Dispatch(cmd_id, v)) { return; }
     if (cmd_id == CMD_STATUS_QUERY || cmd_id == CMD_HW_QUERY)
     {
@@ -383,9 +397,9 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             }
             break;
 
-        case CMD_VOFA_GRP:                          /* 0x31 切显示组：0~8 */
+        case CMD_VOFA_GRP:                          /* 0x31 切显示组：0~9 */
         {
-            uint8_t g = (uint8_t)(_myClamp(v, 0.0f, (float)VOFA_GRP_IDENTIFY) + 0.5f);
+            uint8_t g = (uint8_t)(_myClamp(v, 0.0f, (float)VOFA_GRP_COMPARE) + 0.5f);
             M0_Param.vofa_grp = g;
             break;
         }
@@ -424,12 +438,26 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             M0_Param.ang_spd_max = _myClamp(v, 5.0f, 2000.0f);
             break;
 
-        case CMD_COG_EN:                            /* 0x37 齿槽前馈开关 */
-            /*加：位置索引的齿槽/摩擦前馈。
-             * 必须先用 0x38 标定出表，否则打开也没补偿（表无效时 Cog_Comp 返回 0）。
-             * 补偿值每秒都在被 COG_MAX_COMP_A(0.5A) 硬钳着，表坏了也不会飞车。
-             *齿槽功能恢复启用（11-23 曾整体停用，真凶已查明与此无关）。 */
-            M0_Param.cog_en = (v >= 0.5f) ? 1u : 0u;
+        case CMD_COG_EN:
+            if (v == 0.0f) M0_Param.cog_en = 0u;
+#if COG_ENABLE
+            else if (v == 1.0f && Cog_IsValid() && !Cog_AutoBusy() &&
+                     !Calib_AutoBusy() && !M0_Param.cog_cal && M0_Param.calib_ok)
+                M0_Param.cog_en = 1u;
+#endif
+            break;
+
+        case CMD_CUR_DAMPING:
+            if ((v == 0.0f || v == 1.0f) && Tune_Stopped())
+                (void)Moto_Current_SetDamping((uint8_t)v);
+            break;
+
+        case CMD_TRACE_ARM:
+            if (v == 0.0f) Trace_Arm(0u);
+            else if (v == 1.0f && !Cog_AutoBusy() && !Calib_AutoBusy() &&
+                     M0_Param.Mode == Current_Mode && M0_Param.State == moto_Start &&
+                     M0_Param.cur_ang_src == CUR_ANG_ENC && !Vofa_ProtoStopPending())
+                Trace_Arm(1u);
             break;
 
         case CMD_COG_CAL:                           /* 0x38 一键测齿槽表（约 65 s：有感闭环 4 rpm 正反转各 2 圈，1024 点自动存 Flash） */

@@ -13,7 +13,7 @@
  *    ③ 4310 为 24N28P，理想齿槽基频 = LCM(24, 28) = 168 次/机械圈：
  *       表长 1024 点（~6.1 点/齿槽周期），采用轻度 [0.10, 0.80, 0.10] 圆周滤波
  *       （168 次基波保留 >90%），运行时按 bin 中心对齐做 21 位线性插值，
- *       并附带电流环相位超前校正与高速平滑淡出（120~220 rpm）。
+ *       保留相位超前，手动开关的过渡由电流环执行。
  *
  *  状态机 Cog_AutoPoll() 由主循环按 1 ms 节拍推进，绝不阻塞 20 kHz ISR。
  * ==========================================================================*/
@@ -29,7 +29,7 @@
 #define COG_BIN_MASK        ((uint32_t)(COG_BIN - 1u))               /* 0x7FF */
 #define COG_BIN_HALF        ((int32_t)(COG_BIN >> 1))                /* 1024  */
 #define COG_WIN             ((int32_t)(COG_SAMP_WIN * (COG_BIN / 32u)))
-/* 相位超前最大前推 4 个 bin（8192 码 = 1.4°，覆盖至 220 rpm 淡出上限） */
+/* 相位超前最大前推 4 个 bin（8192 码 = 1.4°） */
 #define COG_ADV_MAX         ((int32_t)(COG_BIN * 4u))
 /* 有效齿槽最小峰值门限（低于 3 mA 视为电机未动或纯噪声） */
 #define COG_MIN_PEAK_A      (0.003f)
@@ -135,18 +135,8 @@ float Cog_Comp(void)
     float    frac;
     float    v_interp;
     float    comp;
-    float    rpm_abs;
 
     if ((Enc_IsHealthy() == 0u) || (Cog_IsValid() == 0u))
-    {
-        g_cog_raw = 0;
-        return 0.0f;
-    }
-
-    /* 高速平滑淡出：4310（24N28P）在 >220 rpm 时 168 次齿槽 >616 Hz，
-     * 已超出 450 Hz 电流环带宽，淡出避免相位滞后反激高频电流噪声 */
-    rpm_abs = fabsf(g_enc.rpm);
-    if (rpm_abs >= COG_FADE_END_RPM)
     {
         g_cog_raw = 0;
         return 0.0f;
@@ -176,11 +166,6 @@ float Cog_Comp(void)
     g_cog_raw = g_cog.tab[idx0];
 
     comp = v_interp * g_cog.lsb_a;
-
-    if (rpm_abs > COG_FADE_START_RPM)
-    {
-        comp *= (COG_FADE_END_RPM - rpm_abs) * (1.0f / (COG_FADE_END_RPM - COG_FADE_START_RPM));
-    }
 
     return comp;
 }
@@ -215,6 +200,7 @@ static void Cog_Clear(void)
         g_has_f[i] = 0u;
     }
 
+    M0_Param.cog_en = 0u;
     g_cog_rev     = 0u;
     g_cog_ang     = 0;
     g_cog_tmr     = 0u;
@@ -757,7 +743,7 @@ void Cog_AutoPoll(void)
 
         /* 先停机再置存盘标志，Flash 层负责等待停机确认。 */
         Cog_CleanupAndStop();
-        M0_Param.cog_en = 1u;
+        M0_Param.cog_en = 0u;   /* 标定成功也由用户显式开启 */
         g_cog_need_save = 1u;
         g_cog_st        = COG_ST_DONE;
         break;
