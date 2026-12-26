@@ -105,6 +105,15 @@ int main(void)
     assert(receive);
     VOFA_Poll();
     assert(locks == 0);
+    s_tx_ready=1; s_div_cnt=2;
+    VOFA_DiscardPendingSample();
+    assert(s_tx_ready==0xFF && s_div_cnt==0);
+    cmd(CMD_DRIVER_REINIT,0); assert(!VOFA_ReinitReq);
+    M0_Param.State=moto_Start;
+    cmd(CMD_DRIVER_REINIT,1); assert(!VOFA_ReinitReq);
+    M0_Param.State=moto_Stop;
+    cmd(CMD_DRIVER_REINIT,1); assert(VOFA_ReinitReq);
+    VOFA_ReinitReq=0;
     for (int split = 0; split < 7; ++split)
     {
         push(0x15, 100);
@@ -128,6 +137,8 @@ int main(void)
     assert(Vofa_ProtoStopPending() == CMD_EMERGENCY);
     VOFA_Poll();
     assert(!Vofa_ProtoTakeCmd(NULL,NULL) && !clears);
+    cmd(CMD_DIAG_QUERY,1); assert(VOFA_DiagReq);
+    cmd(CMD_DRIVER_REINIT,1); assert(!VOFA_ReinitReq && s_estop);
     cmd(0x04, 0); cmd(0x01, 0); cmd(0x54, 0); cmd(0x5d, 0);
     assert(M0_Param.State == moto_Stop && !Calib_AutoBusy());
     cmd(0x03, 0);
@@ -161,6 +172,9 @@ int main(void)
     cmd(0x6e, 0.5f); assert(!strcmp(reply, "\n@4310,1,3,0\n"));
     cmd(0x07, 0); cmd(0x20, 2); cmd(0x21, -2);
     assert(M0_Param.Id_tgt == CUR_TGT_MAX_A && M0_Param.Iq_tgt == -CUR_TGT_MAX_A);
+    cmd(CMD_VOFA_GRP, 8); assert(M0_Param.vofa_grp == VOFA_GRP_IDENTIFY);
+    cmd(CMD_VOFA_GRP, 99); assert(M0_Param.vofa_grp == VOFA_GRP_IDENTIFY);
+    cmd(CMD_VOFA_GRP, 3); assert(M0_Param.vofa_grp == VOFA_GRP_SPD);
     healthy = 0; cmd(0x01, 0); assert(Moto_ConfirmStopped());
     healthy = 1; offset_ready = 0; cmd(0x01, 0); assert(Moto_ConfirmStopped());
     offset_ready = 1; cmd(0x01, 0); assert(M0_Param.State == moto_Start);
@@ -204,7 +218,7 @@ int main(void)
         v[0]=5;v[1]=0.25f;v[2]=0.001f;v[10]=480;v[24]=24;
         Tune_Apply(v);
         cmd(0x70,128);
-        assert(!strncmp(reply,"\n@4310,1,254,0,30000,",21));
+        assert(!strncmp(reply,"\n@4310,1,254,0,30100,",21));
         puts(reply);
         tag=Tune_Tag(v);
         cmd(0x71,(float)tag);
@@ -235,6 +249,37 @@ int main(void)
         assert(tune_slot==62 && tune_seq==2);
         M0_Param.pos_kp=100;Tune_Load();assert(M0_Param.pos_kp==650);
         tune_sim[1].crc^=1;Tune_Load();assert(M0_Param.pos_kp==500);
+        {
+            TuneRecord30 old={0};
+            TuneRecord untouched;
+            old.magic=TUNE_MAGIC; old.version=30000u; old.seq=7;
+            memcpy(old.values,v,sizeof(old.values));
+            old.values[0]=9.0f; old.values[1]=0.35f; old.values[10]=777.0f;
+            old.values[25]=2; old.values[26]=3; old.values[28]=0.002f;
+            old.crc=Tune_Crc(&old,128); old.seal=~old.seq;
+            memcpy(&tune_sim[1],&old,sizeof(old));
+            untouched=tune_sim[1];
+            Tune_Load();
+            assert(tune_legacy && tune_seq==7 && tune_slot==62 && M0_Param.pos_kp==777);
+            assert(M0_Param.cur_kp==9 && M0_Param.cur_ki==0.35f && M0_Param.spd_beta==1);
+            assert(fabsf(M0_Param.cur_bw-716.197f)<0.01f);
+            assert(!memcmp(&untouched,&tune_sim[1],sizeof(untouched)));
+            cmd(0x70,128); assert((tune_flags & 14u)==10u);
+            Tune_Read(v); tag=Tune_Tag(v);
+            cmd(0x71,(float)tag);cmd(0x99,4);cmd(0x72,(float)Tune_Tag(tune_stage));
+            assert(tune_code==3 && M0_Param.low_gain==2);
+            tune_fail=1;cmd(0x73,(float)tag);cmd(0x74,(float)(tag^0x4310a5));
+            assert(tune_code==4); Tune_Load();assert(tune_legacy && tune_slot==62);
+            tune_fail=0;cmd(0x73,(float)tag);cmd(0x74,(float)(tag^0x4310a5));
+            assert(!tune_legacy && tune_slot==61 && tune_seq==8 && Tune_Check(&tune_sim[0]));
+            assert(!memcmp(&untouched,&tune_sim[1],sizeof(untouched)));
+            Tune_Load();assert(!tune_legacy && tune_seq==8);
+            tune_sim[0].crc^=1;Tune_Load();assert(tune_legacy && tune_seq==7);
+            old.crc^=1;memcpy(&tune_sim[1],&old,sizeof(old));Tune_Load();assert(!tune_slot);
+            old.values[28]=0;old.crc=Tune_Crc(&old,128);
+            memcpy(&tune_sim[1],&old,sizeof(old));Tune_Load();assert(!tune_slot);
+            puts("PASS 3.0 migration, reserved fields, explicit commit and power loss");
+        }
         puts("PASS RAM staging, range, stop, expiry, durable slots, interrupted flash, CRC fallback");
     }
     puts("PASS: protocol, split frames, overflow, stop priority, command gates, query, calibration");

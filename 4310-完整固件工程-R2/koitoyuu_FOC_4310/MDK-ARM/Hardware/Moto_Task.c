@@ -35,7 +35,7 @@ uint16_t g_sl_settle = 0u;
 /* 无感速度环的目标斜坡当前值（rpm） */
 float g_sl_spd_ref = 0.0f;
 
-/* 速度外环分频计数：20 kHz / SPD_LOOP_DIV = 4 kHz。
+/* 速度外环分频计数：20 kHz / SPD_LOOP_DIV = 10 kHz。
  * 速度环、位置环、无感环三个模块共用同一个计数器（一次只跑一个模式）。 */
 uint8_t g_spd_div = 0u;
 

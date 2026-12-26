@@ -15,41 +15,22 @@
 /* @brief 速度 PI 内核（从 Moto_Speed_Loop 抽出） */
 void Moto_Speed_PI(float spd_ref)
 {
-    const float Ts_spd = M0_Param.Ts * (float)SPD_LOOP_DIV;   /* 外环周期 250µs */
+    const float Ts_spd = M0_Param.Ts * (float)SPD_LOOP_DIV;   /* 外环周期 100µs (10 kHz) */
 
     /* 测速源跟着角度源走 —— 有感侧乘 enc_dir 与电角度正方向对齐，防止 enc_dir=-1 时正反馈 */
     const float n_fb = (M0_Param.cur_ang_src == CUR_ANG_SMO)
                            ? SMO.n_rpm
                            : (g_enc.rpm * M0_Param.enc_dir);
 
-    float err_rpm = spd_ref - n_fb;
-
-    /* 无感闭环下速度环的缩放策略（改了三版，三代都留在这，别只读最新那段） */
     float kp = M0_Param.spd_kp;
     float ki = M0_Param.spd_ki;
-    float iq_max = M0_Param.spd_iq_max;      /* 有感：用全局设定（默认 ±0.8 A） */
+    float iq_max = M0_Param.spd_iq_max;      /* 有感：用全局设定（默认 ±1.2 A） */
 
-    /*低速增益提升（见 Moto.h 的 SPD_LOW_* 说明）。
-     * 低速时 Kp/Ki 太小 → 输出 25mA 推不动静摩擦 → 电机卡在死区里抖、
-     * 积分正负抵消。低速段把增益乘上来，高速段完全不受影响。 */
-    if (fabsf(spd_ref) < SPD_VLOW_RPM)          /* < 10 rpm：×5（超低速档）   */
-    {
-        kp *= M0_Param.vlow_gain;
-        ki *= M0_Param.vlow_gain;
-    }
-    else if (fabsf(spd_ref) < SPD_LOW_RPM)      /* 10~30 rpm：×4（低速档）    */
-    {
-        kp *= M0_Param.low_gain;
-        ki *= M0_Param.low_gain;
-    }
+    /* 全速域统一使用基础 Kp/Ki（不再做低速倍数放大，避免低速段增益跳变与振荡） */
 
     if (M0_Param.cur_ang_src == CUR_ANG_SMO)
     {
-        /*Kp、Ki 同比例缩到 0.12（穿越 54.7 → 6.6 Hz）。
-         * Kp 和 Ki 必须一起缩，否则零点位置跑了 —— 理由见 Moto.h 的宏说明。
-         *
-         * 之前只缩 Ki、保留 Kp，结果穿越还在 54.7 Hz、PLL 才 11.8 Hz，
-         * 相位裕度是负的（−198°），这就是切换后必然发散的数学原因。 */
+        /* 无感闭环同比缩放，保持穿越频率落在 PLL 带宽 1/3 内 */
         kp *= SL_SPD_GAIN_SCALE;
         ki *= SL_SPD_GAIN_SCALE;
 
@@ -57,19 +38,40 @@ void Moto_Speed_PI(float spd_ref)
         if (iq_max > SL_SPD_IQ_MAX_A) { iq_max = SL_SPD_IQ_MAX_A; }
     }
 
-    /* 抗积分饱和改成【条件积分】，照抄 V4.3.1 pid_drv.c 的做法。 */
+    /* 2-DOF PI 设定值前馈滤波：F(s) = (β·Ti·s + 1) / (Ti·s + 1)，Ti = Kp / Ki。
+     * 等价于比例项设定值加权 β，同时积分器稳态无偏置、不占 iq_max 饱和空间；
+     * 仅在有感纯速度模式生效，位置/无感/齿槽标定保持直通。 */
+    float spd_eff = spd_ref;
+    if ((M0_Param.Mode == Speed_Mode) && (M0_Param.cur_ang_src == CUR_ANG_ENC) &&
+        (M0_Param.cog_cal == 0u) && (M0_Param.ang_on == 0u))
     {
-        float iq_unsat = kp * err_rpm + M0_Param.spd_integ;
-
-        if ((iq_unsat < iq_max) && (iq_unsat > -iq_max))
+        float beta = _myClamp(M0_Param.spd_beta, 0.0f, 1.0f);
+        if ((beta < 0.999f) && (ki > 1.0e-4f) && (kp > 1.0e-6f))
         {
-            M0_Param.spd_integ += ki * Ts_spd * err_rpm;
+            float ti    = kp / ki;
+            float alpha = Ts_spd / (ti + Ts_spd);
+            M0_Param.spd_ref_f += alpha * (spd_ref - M0_Param.spd_ref_f);
+            spd_eff = beta * spd_ref + (1.0f - beta) * M0_Param.spd_ref_f;
         }
-        /* 仍然保留一道硬钳，防数值异常 */
-        if (!(M0_Param.spd_integ == M0_Param.spd_integ)) { M0_Param.spd_integ = 0.0f; }
-        if (M0_Param.spd_integ >  iq_max) M0_Param.spd_integ =  iq_max;
-        if (M0_Param.spd_integ < -iq_max) M0_Param.spd_integ = -iq_max;
+        else
+        {
+            M0_Param.spd_ref_f = spd_ref;
+        }
     }
+    else
+    {
+        M0_Param.spd_ref_f = spd_ref;
+    }
+
+    float err_rpm = spd_eff - n_fb;
+
+    /* 抗积分饱和：Back-Calculation 反算退饱和，出饱和无拖尾 */
+    float iq_unsat = kp * err_rpm + M0_Param.spd_integ;
+    float iq_sat   = _myClamp(iq_unsat, -iq_max, iq_max);
+    M0_Param.spd_integ += ki * Ts_spd * err_rpm + 0.25f * (iq_sat - iq_unsat);
+    if (!(M0_Param.spd_integ == M0_Param.spd_integ)) { M0_Param.spd_integ = 0.0f; }
+    if (M0_Param.spd_integ >  iq_max) { M0_Param.spd_integ =  iq_max; }
+    if (M0_Param.spd_integ < -iq_max) { M0_Param.spd_integ = -iq_max; }
 
     float iq = kp * err_rpm + M0_Param.spd_integ;
     if (!(iq == iq)) { iq = 0.0f; }          /* NaN 保护 */
@@ -132,7 +134,7 @@ void Moto_Speed_PI(float spd_ref)
 /* @brief 速度环（Speed_Mode 专用，架构重构） */
 void Moto_Speed_Loop(void)
 {
-    /* 外环降频：速度环/角度环跑 4 kHz，电流环仍然每拍 20 kHz */
+    /* 外环降频：速度环/角度环跑 10 kHz，电流环仍然每拍 20 kHz */
     if (++g_spd_div < SPD_LOOP_DIV)
     {
         Moto_Current_Loop();              /* 还没到外环节拍：只跑内环 */
@@ -140,7 +142,7 @@ void Moto_Speed_Loop(void)
     }
     g_spd_div = 0u;
 
-    const float Ts_spd = M0_Param.Ts * (float)SPD_LOOP_DIV;   /* 外环周期 250µs */
+    const float Ts_spd = M0_Param.Ts * (float)SPD_LOOP_DIV;   /* 外环周期 100µs */
 
     /* 力矩子模式（命令 0x32）：速度 PI 不参与，Iq 目标直接由 0x21 给 ---- */
     if (M0_Param.spd_en == 0u)

@@ -118,9 +118,17 @@ int main(void)
     Moto_Set_State(moto_Start);
     assert(M0_Param.State == moto_Start && !Moto_ConfirmStopped());
     Moto_Current_Loop();
-    /* d:q = 1.5:2 after compensation. Both PI and feedforward use (0.9, 1.2). */
-    assert(fabsf(M0_Param.Ud - 1.8f) < 1.0e-5f);
-    assert(fabsf(M0_Param.Uq - 2.4f) < 1.0e-5f);
+    /* d:q = 1.5:2 after compensation. Reference vector clamps to (0.9, 1.2), w=0 so PI only. */
+    assert(fabsf(M0_Param.Ud - 0.9f) < 1.0e-5f);
+    assert(fabsf(M0_Param.Uq - 1.2f) < 1.0e-5f);
+    /* Above 50 rpm, cogging feedforward must drop to zero cleanly. */
+    g_enc.rpm = 50.0f;
+    Moto_Current_Loop();
+    assert(M0_Param.cog_comp == 0.0f);
+    g_enc.rpm = 45.0f;
+    Moto_Current_Loop();
+    assert(fabsf(M0_Param.cog_comp - 0.25f) < 1.0e-5f);
+    g_enc.rpm = 0.0f;
     healthy = 0;
     Moto_Current_Loop();
     assert(M0_Param.State == moto_Stop && g_stop_reason == 8);

@@ -288,9 +288,182 @@ uint32_t Moto_HardwareFlags(void)
         (M0_Param.calib_ok ? 2048u : 0u);
 }
 
-void Moto_Init(void)
+/* 彻底关闭 PWM 输出与双 ADC 注入链（仅主循环调用，确保重新校准前 ADC 处于关闭态） */
+static void Moto_StopHardwareChain(void)
+{
+    s_sampling_ready = 0u;
+    HAL_NVIC_DisableIRQ(ADC1_2_IRQn);
+    VOFA_DiscardPendingSample();
+    Moto_InvalidateCurrentOffset();
+
+    TIM1->BDTR &= ~TIM_BDTR_MOE;
+    PWM_Set_CCR_A(0);
+    PWM_Set_CCR_B(0);
+    PWM_Set_CCR_C(0);
+
+    (void)HAL_TIM_PWM_Stop(&htim1, TIM_CHANNEL_1);
+    (void)HAL_TIM_PWM_Stop(&htim1, TIM_CHANNEL_2);
+    (void)HAL_TIM_PWM_Stop(&htim1, TIM_CHANNEL_3);
+    (void)HAL_TIMEx_PWMN_Stop(&htim1, TIM_CHANNEL_1);
+    (void)HAL_TIMEx_PWMN_Stop(&htim1, TIM_CHANNEL_2);
+    (void)HAL_TIMEx_PWMN_Stop(&htim1, TIM_CHANNEL_3);
+    (void)HAL_TIM_PWM_Stop(&htim1, TIM_CHANNEL_4);
+    TIM1->CR1 &= ~TIM_CR1_CEN;
+
+    /* STM32G4 双 ADC 规范：先停主 ADC1，再停从 ADC2 */
+    (void)HAL_ADCEx_InjectedStop_IT(&hadc1);
+    (void)HAL_ADCEx_InjectedStop(&hadc2);
+    ADC1->ISR = (ADC_ISR_JEOS | ADC_ISR_JEOC);
+    NVIC_ClearPendingIRQ(ADC1_2_IRQn);
+}
+
+/* 启动硬件采样链：校验驱动结果 → ADC1/2 自校准 → TIM1 三相互补 PWM → 双 ADC 注入 → 电流零偏校准。
+ * 任何一步失败都彻底回滚到 MOE=0、停机态；成功也保持 moto_Stop / IDLE_Mode，绝不自启动电机。 */
+static uint8_t Moto_StartHardwareChain(void)
 {
     uint32_t start_ms;
+
+    s_sampling_ready = 0u;
+    Moto_InvalidateCurrentOffset();
+    M0_Param.State = moto_Stop;
+    M0_Param.Mode  = IDLE_Mode;
+
+    /**** 三相占空比先清零，防止上电/重初始化瞬间误通电 ****/
+    PWM_Set_CCR_A(0);
+    PWM_Set_CCR_B(0);
+    PWM_Set_CCR_C(0);
+
+    /**** ADC 自校准（G4 上电必做，不做零点会漂几十个 LSB）****/
+    g_init_step = 1u;
+    if (Vofa_ProtoStopPending()) { goto init_failed; }
+    if (Stspin_InitResult != HAL_OK) { goto init_failed; }
+    g_init_step = 2u;
+    if (HAL_ADCEx_Calibration_Start(&hadc1, ADC_SINGLE_ENDED) != HAL_OK) { goto init_failed; }
+    g_init_step = 3u;
+    if (HAL_ADCEx_Calibration_Start(&hadc2, ADC_SINGLE_ENDED) != HAL_OK) { goto init_failed; }
+
+    /* 运放自校准 + 启动（当前旧板：必须执行，三个都不能少） */
+#if !HW_BOARD3_INLINE_SENSE
+    HAL_OPAMP_SelfCalibrate(&hopamp1);
+    HAL_OPAMP_SelfCalibrate(&hopamp2);
+    HAL_OPAMP_SelfCalibrate(&hopamp3);
+    HAL_OPAMP_Start(&hopamp1);
+    HAL_OPAMP_Start(&hopamp2);
+    HAL_OPAMP_Start(&hopamp3);
+#endif
+
+    /**** 三相互补 PWM（CHx 和 CHxN 两个都要开）****/
+    g_init_step = 4u;
+    if (Vofa_ProtoStopPending()) { goto init_failed; }
+    TIM1->CCR4 = TIM1->ARR - 3;
+    if ((HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1) != HAL_OK) ||
+        (HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_2) != HAL_OK) ||
+        (HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_3) != HAL_OK) ||
+        (HAL_TIMEx_PWMN_Start(&htim1, TIM_CHANNEL_1) != HAL_OK) ||
+        (HAL_TIMEx_PWMN_Start(&htim1, TIM_CHANNEL_2) != HAL_OK) ||
+        (HAL_TIMEx_PWMN_Start(&htim1, TIM_CHANNEL_3) != HAL_OK) ||
+        (HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_4) != HAL_OK))
+    {
+        goto init_failed;
+    }
+    TIM1->CNT = 0;
+    Moto_NVIC_Init();
+
+    /* ADC1 每个注入序列只发一次 JEOS，ADC2 不开中断。 */
+    g_init_step = 5u;
+    if (HAL_ADCEx_InjectedStart(&hadc2) != HAL_OK) { goto init_failed; }
+    g_init_step = 6u;
+    if (HAL_ADCEx_InjectedStart_IT(&hadc1) != HAL_OK) { goto init_failed; }
+    g_init_step = 7u;
+    if (!(TIM1->CR1 & TIM_CR1_CEN) || !(TIM1->BDTR & TIM_BDTR_MOE)) { goto init_failed; }
+
+    g_init_step = 8u;
+    if (Vofa_ProtoStopPending()) { goto init_failed; }
+    s_sampling_ready = 1u;
+    Moto_Calib_Restart();
+    start_ms = HAL_GetTick();
+    while (M0_Param.State == moto_Calib)
+    {
+        /* 正常约 25 ms，触发链路异常时保持停机并返回通信主循环。 */
+        if (Vofa_ProtoStopPending() || (HAL_GetTick() - start_ms) >= 100u) { goto init_failed; }
+    }
+    if (Vofa_ProtoStopPending()) { goto init_failed; }
+    if (!Moto_CurrentOffsetReady())
+    {
+        g_init_step = 9u;
+        goto init_failed;
+    }
+
+    g_init_step = 0u;
+    g_stop_reason = 0u;
+    M0_Param.State = moto_Stop;
+    M0_Param.Mode  = IDLE_Mode;
+    return 1u;
+
+init_failed:
+    Moto_StopHardwareChain();
+    g_stop_reason = (g_init_step == 9u) ? 9u : 10u;
+    Moto_Set_State(moto_Stop);
+    M0_Param.Mode = IDLE_Mode;
+    return 0u;
+}
+
+/* 受控重新初始化（仅在确认停机、满足保护条件后由用户显式触发，绝不自动运行电机） */
+uint8_t Moto_ControlledReinit(void)
+{
+    uint8_t ok;
+
+    if ((__get_IPSR() != 0u) || (__get_PRIMASK() != 0u) ||
+        (M0_Param.State != moto_Stop) || (Vofa_ProtoStopPending() != 0u))
+    {
+        return 0u;
+    }
+
+    /* 若采样链已运行，必须确认停机 ISR 与 CCR=0 生效；若未运行，必须确认 MOE 与计数均关闭 */
+    if (s_sampling_ready != 0u)
+    {
+        if (Moto_ConfirmStopped() == 0u) { return 0u; }
+    }
+    else
+    {
+        if (((TIM1->BDTR & TIM_BDTR_MOE) != 0u) || ((TIM1->CR1 & TIM_CR1_CEN) != 0u))
+        {
+            return 0u;
+        }
+    }
+
+    /* 彻底清除所有运动目标与旧状态，防止后续误动 */
+    Moto_Set_Mode(IDLE_Mode);
+    M0_Param.if_target_rpm  = 0.0f;
+    M0_Param.spd_target_rpm = 0.0f;
+    M0_Param.Id_tgt         = 0.0f;
+    M0_Param.Iq_tgt         = 0.0f;
+    M0_Param.ol_w           = 0.0f;
+    SMO_Reset();
+
+    /* 先停硬件采样链再重跑 STSPIN32G4 状态机 */
+    Moto_StopHardwareChain();
+    HAL_Delay(2u);
+
+    (void)Stspin_Init();
+    ok = Moto_StartHardwareChain();
+
+    /* 硬保证：无论成败都停在 IDLE / moto_Stop，禁止自动恢复电机运行 */
+    M0_Param.State = moto_Stop;
+    M0_Param.Mode  = IDLE_Mode;
+    PWM_Set_CCR_A(0);
+    PWM_Set_CCR_B(0);
+    PWM_Set_CCR_C(0);
+
+    if (ok != 0u)
+    {
+        Moto_Driver_Enable();
+    }
+    return ok;
+}
+
+void Moto_Init(void)
+{
     s_sampling_ready = 0u;
     /**** 0. 三角函数查表 —— 必须最先 ****/
 #if (_MATH_LUT_EN)
@@ -345,10 +518,12 @@ void Moto_Init(void)
     M0_Param.cur_umag   = 0.0f;
     M0_Param.cur_ang_src= CUR_ANG_ENC;
 
-    /* 速度环（10-08 加）：默认关，参数保守（J 未知，现场整定） */
+    /* 速度环（10-08 加）：方案一优化参数（10kHz / 2-DOF PI / 平滑低速倍率） */
     M0_Param.spd_en     = 0u;
     M0_Param.spd_kp     = SPD_KP_DEF;
     M0_Param.spd_ki     = SPD_KI_DEF;
+    M0_Param.spd_beta   = SPD_BETA_DEF;
+    M0_Param.spd_ref_f  = 0.0f;
     M0_Param.spd_integ  = 0.0f;
     M0_Param.spd_target_rpm = 0.0f;
     M0_Param.spd_iq_max = SPD_IQ_MAX_A;
@@ -417,73 +592,7 @@ void Moto_Init(void)
     Tune_Load();
 
     /* 完成 ADC 和 PWM 初始化后再启动校准。 */
-    M0_Param.State = moto_Stop;
-    M0_Param.Mode  = IDLE_Mode;
-
-    /**** 2. 三相占空比先清零，防止上电瞬间误通电 ****/
-    PWM_Set_CCR_A(0);
-    PWM_Set_CCR_B(0);
-    PWM_Set_CCR_C(0);
-
-    /**** 3. ADC 自校准（G4 上电必做，不做零点会漂几十个 LSB）****/
-    g_init_step = 1u;
-    if (Stspin_InitResult != HAL_OK) { goto init_failed; }
-    g_init_step = 2u;
-    if (HAL_ADCEx_Calibration_Start(&hadc1, ADC_SINGLE_ENDED) != HAL_OK) { goto init_failed; }
-    g_init_step = 3u;
-    if (HAL_ADCEx_Calibration_Start(&hadc2, ADC_SINGLE_ENDED) != HAL_OK) { goto init_failed; }
-
-    /* 4. 运放自校准 + 启动（当前旧板：必须执行，三个都不能少） */
-#if !HW_BOARD3_INLINE_SENSE
-    HAL_OPAMP_SelfCalibrate(&hopamp1);
-    HAL_OPAMP_SelfCalibrate(&hopamp2);
-    HAL_OPAMP_SelfCalibrate(&hopamp3);
-    HAL_OPAMP_Start(&hopamp1);
-    HAL_OPAMP_Start(&hopamp2);
-    HAL_OPAMP_Start(&hopamp3);
-#endif
-
-    /**** 5. 三相互补 PWM（CHx 和 CHxN 两个都要开）****/
-    g_init_step = 4u;
-    TIM1->CCR4 = TIM1->ARR - 3;
-    if ((HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_1) != HAL_OK) ||
-        (HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_2) != HAL_OK) ||
-        (HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_3) != HAL_OK) ||
-        (HAL_TIMEx_PWMN_Start(&htim1, TIM_CHANNEL_1) != HAL_OK) ||
-        (HAL_TIMEx_PWMN_Start(&htim1, TIM_CHANNEL_2) != HAL_OK) ||
-        (HAL_TIMEx_PWMN_Start(&htim1, TIM_CHANNEL_3) != HAL_OK) ||
-        (HAL_TIM_PWM_Start(&htim1, TIM_CHANNEL_4) != HAL_OK))
-    {
-        goto init_failed;
-    }
-    TIM1->CNT = 0;
-    Moto_NVIC_Init();
-
-    /* ADC1 每个注入序列只发一次 JEOS，ADC2 不开中断。 */
-    g_init_step = 5u;
-    if (HAL_ADCEx_InjectedStart(&hadc2) != HAL_OK) { goto init_failed; }
-    g_init_step = 6u;
-    if (HAL_ADCEx_InjectedStart_IT(&hadc1) != HAL_OK) { goto init_failed; }
-    g_init_step = 7u;
-    if (!(TIM1->CR1 & TIM_CR1_CEN) || !(TIM1->BDTR & TIM_BDTR_MOE)) { goto init_failed; }
-
-    g_init_step = 8u;
-    s_sampling_ready = 1u;
-    Moto_Calib_Restart();
-    start_ms = HAL_GetTick();
-    while (M0_Param.State == moto_Calib)
-    {
-        /* 正常约 25 ms，触发链路异常时保持停机并返回通信主循环。 */
-        if ((HAL_GetTick() - start_ms) >= 100u) { goto init_failed; }
-    }
-    g_init_step = Moto_CurrentOffsetReady() ? 0u : 9u;
-    return;
-
-init_failed:
-    s_sampling_ready = 0u;
-    TIM1->BDTR &= ~TIM_BDTR_MOE;
-    g_stop_reason = 10u;
-    Moto_Set_State(moto_Stop);
+    (void)Moto_StartHardwareChain();
 }
 
 
@@ -549,17 +658,11 @@ void Moto_upDate(struct Moto_Param* moto)
  * 给 VOFA 上位的 12 个通道（VOFA_CH_NUM，按 0x31 分组切换内容）
  * VOFA 上位机里也要把"通道数"改成 12，否则帧长对不上（52 字节/帧）
  *============================================================================*/
-void Moto_VOFA_Update(void)
+/* 组装当前 VOFA 分组的 12 路浮点快照（供 ISR 正常波形与主循环独立心跳共用） */
+void Moto_VOFA_BuildFrame(float *ch)
 {
-    float ch[VOFA_CH_NUM];
     float th_enc;
     float rpm_dir;
-
-    /* 按需组帧：非上报拍或发送缓冲忙时直接跳过 12 路通道计算和 memcpy */
-    if (VOFA_NeedFrame() == 0u)
-    {
-        return;
-    }
 
     th_enc  = Enc_MechRadDir(M0_Param.enc_dir);
     rpm_dir = g_enc.rpm * M0_Param.enc_dir;
@@ -696,8 +799,36 @@ void Moto_VOFA_Update(void)
         ch[10] = M0_Param.Iq;
         ch[11] = M0_Param.cog_hold_iq;      /* 标定期间 Iq 垫底 A */
         break;
+
+    /* ── 组8：参数辨识模式（0x5D 在线 Rs/Ls/编码器辨识）── */
+    case VOFA_GRP_IDENTIFY:
+        ch[0]  = IDN_dbg_st;                /* 辨识阶段 0=RES 1=IND 2=ENC 3=DONE 4=FAIL */
+        ch[1]  = (float)VOFA_CalibResult;   /* 辨识结果码 10=进行中 11=成功 12=中止 13=失败 */
+        ch[2]  = M0_Param.Id;               /* d 轴实测电流 A */
+        ch[3]  = M0_Param.Iq;               /* q 轴实测电流 A */
+        ch[4]  = M0_Param.Ud;               /* d 轴激励电压 V */
+        ch[5]  = M0_Param.Uq;               /* q 轴激励电压 V */
+        ch[6]  = M0_Param.Rs;               /* 相电阻 Rs Ω */
+        ch[7]  = M0_Param.Ls * 1000.0f;     /* 相电感 Ls mH */
+        ch[8]  = IDN_dbg_i1;                /* 电阻第一工作点电压 V1 V */
+        ch[9]  = IDN_dbg_i2;                /* 电阻第二工作点电压 V2 V */
+        ch[10] = IDN_dbg_iref;              /* 电感稳态基准电流 i_ref A */
+        ch[11] = IDN_dbg_lscnt;             /* 电感采样计数 0~30 */
+        break;
+    }
+}
+
+void Moto_VOFA_Update(void)
+{
+    float ch[VOFA_CH_NUM];
+
+    /* 按需组帧：非上报拍或发送缓冲忙时直接跳过 12 路通道计算和 memcpy */
+    if ((g_init_step != 0u) || (VOFA_NeedFrame() == 0u))
+    {
+        return;
     }
 
+    Moto_VOFA_BuildFrame(ch);
     VOFA_PushNow(ch);
 }
 
@@ -732,14 +863,15 @@ void Moto_Set_State(enum Moto_State x)
             M0_Param.ol_w = 0.0f;
             M0_Param.spd_integ = 0.0f;
             M0_Param.spd_ref = 0.0f;
+            M0_Param.spd_ref_f = 0.0f;
             g_spd_div = 0u;
         }
         return;
     }
 
     if ((x == moto_Start) &&
-        ((M0_Param.State == moto_Calib) || (Moto_CurrentOffsetReady() == 0u) ||
-         (Vofa_ProtoStopPending() != 0u)))
+        ((M0_Param.State == moto_Calib) || (Moto_SamplingReady() == 0u) ||
+         (Moto_CurrentOffsetReady() == 0u) || (Vofa_ProtoStopPending() != 0u)))
     {
         return;
     }
@@ -764,6 +896,7 @@ void Moto_Set_Mode(enum Moto_Mode x)
     M0_Param.cog_comp  = 0.0f;
     M0_Param.ang_on    = 0u;
     M0_Param.spd_ref   = 0.0f;
+    M0_Param.spd_ref_f = 0.0f;
     M0_Param.smo_cal_on  = 0u;
     M0_Param.smo_cal_cnt = 0u;
     M0_Param.smo_cal_sum = 0.0f;
@@ -796,6 +929,7 @@ void Moto_Current_SetBandwidth(float fc_hz)
     float kp, ki;
     fc_hz = _myClamp(fc_hz, CUR_BW_MIN_HZ, CUR_BW_MAX_HZ);
     foc_current_pi_tune(fc_hz, M0_Param.Ls, M0_Param.Rs, M0_Param.Ts, &kp, &ki);
+    M0_Param.cur_bw = fc_hz;
     M0_Param.cur_kp = kp;
     M0_Param.cur_ki = ki;
 }

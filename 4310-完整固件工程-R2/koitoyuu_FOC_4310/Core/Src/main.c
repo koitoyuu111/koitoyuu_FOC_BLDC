@@ -67,7 +67,8 @@ int main(void)
   HAL_Init();
 
   /* USER CODE BEGIN Init */
-
+  /* 尽早锁存 MCU 复位原因（支持 Bootloader 备份寄存器交接与直启读取） */
+  App_ResetCause_Capture();
   /* USER CODE END Init */
 
   /* 配置系统时钟 */

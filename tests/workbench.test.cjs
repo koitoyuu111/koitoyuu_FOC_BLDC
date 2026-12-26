@@ -10,23 +10,20 @@ const frame=(s,v)=>c.fmt(c.encode(c.parse(s),v));
 test("catalog matches every R2 command symbol, dispatcher and default frame",()=>{
   const defines=Object.fromEntries([...source("vofa_proto.h").matchAll(/#define\s+(VOFA_\w+_ID)\s+(0x\w\w)u/g)].map(m=>[m[1],m[2]]));
   const pairs=[...source("vofa.h").matchAll(/\b(CMD_\w+)\s*=\s*(\w+)/g)].map(([,k,v])=>[k,Number(defines[v]||v)]);
-  assert.equal(pairs.length,63);
-  // These two host commands require a newer controller than the bundled R2.
-  const extensions=[["CMD_DIAG_QUERY",0x62],["CMD_DRIVER_REINIT",0x75]];
-  const expected=[...pairs,...extensions];
-  assert.equal(c.catalog.length,expected.length);
-  assert.equal(new Set(c.catalog.map(item=>item.id)).size,expected.length);
-  assert.deepEqual(Object.fromEntries(c.catalog.map(item=>[item.symbol,item.id])),Object.fromEntries(expected));
+  assert.equal(pairs.length,65);
+  assert.deepEqual(Object.fromEntries(c.catalog.map(item=>[item.symbol,item.id])),Object.fromEntries(pairs));
   const code=source("vofa_cmd.c").replace(/\/\*[^]*?\*\//g,"");
-  for(const [symbol] of pairs) assert.match(code,new RegExp("\\b"+symbol+"\\b"));
-  for(const [symbol] of extensions) assert.doesNotMatch(code,new RegExp("\\b"+symbol+"\\b"));
   for(const item of c.catalog){
+    assert.match(code,new RegExp("\\b"+item.symbol+"\\b"));
     assert.ok(item.category);
     c.validate(item.id,item.defVal);
     assert.equal(frame(item.template,{value:item.defVal}),window.Foc4310.buildFrameHex(item.id,item.defVal));
   }
-  assert.equal(c.panels.length,8);
-  for(const group of c.panels) for(const [id] of group)assert.ok(c.catalog.some(it=>it.id===id));
+  assert.equal(c.panels.length,9);
+  for(const group of c.panels){
+    for(const [id] of group)assert.ok(c.catalog.some(it=>it.id===id));
+    assert.ok(group.some(([id])=>id===0x44),"every workspace group should expose 0x44 bandwidth");
+  }
   for(const id of [0x57,0x58,0x59,0x5a])assert.ok(c.panels[4].some(([cmd])=>cmd===id));
 });
 test("fixed bytes, adjacent fields, repeats, Unicode and all integer widths",()=>{
@@ -39,7 +36,7 @@ test("fixed bytes, adjacent fields, repeats, Unicode and all integer widths",()=
 test("invalid templates and numeric overflow block transmission",()=>{
   for(const t of ["","F","GG","AAA","{a:f8}","{x","{constructor}","{value:u64}","FF".repeat(1025)])assert.throws(()=>c.parse(t));
   for(const [t,v] of [["u8",-1],["u16le",65536],["i16",1.1],["f32",1e100],["f32",""],["f64",Infinity]])assert.throws(()=>frame("{a:"+t+"}",{a:v}));
-  for(const [id,v] of [[0x31,8],[0x64,1500],[0x5E,5],[0x69,150],[0x58,2],[0x57,10000]])assert.throws(()=>c.validate(id,v));
+  for(const [id,v] of [[0x31,9],[0x64,1500],[0x5E,5],[0x69,150],[0x58,2],[0x57,10000]])assert.throws(()=>c.validate(id,v));
 });
 test("mechanical target is normalized before f32 encoding, including small degree values",()=>{
   for(const x of [-90,0,1,5,90,360,450]) {
@@ -59,19 +56,19 @@ test("custom bytes preserve HEX and standard switch uses group-aware dispatch",(
 });
 
 
-test("App 3.0 key parameter order, access and limits match the firmware",()=>{
+test("App 3.1 key parameter order, access and limits match the firmware",()=>{
   require("../Koitoyuu-Scope/ui/tune-list.js");
   const list=window.TuneList;
   const rows=source("tune.def").trim().split(/\r?\n/);
-  assert.equal(rows.length,40);
+  assert.equal(rows.length,45);
   assert.equal(list.length,rows.length);
   rows.forEach((line,i)=>{
     const [id,key,min,max]=line.match(/\(([^)]+)\)/)[1].split(/,\s*/);
     assert.equal(+id,i);
-    assert.equal(list[i].key,key.replace(/^M0_Param\.|^g_smo_/,"").replace("tune_lpf","lp"));
-    assert.equal(line.startsWith("RW"),i<29);
-    assert.equal(list[i].min,i<29?+min:undefined);
-    assert.equal(list[i].max,i<29?+max:undefined);
+    assert.equal(list[i].key,key.replace(/^M0_Param\.|^g_smo_|^tune_/,"").replace(/^lpf$/,"lp"));
+    assert.equal(line.startsWith("RW"),i<31);
+    assert.equal(list[i].min,i<31?+min:undefined);
+    assert.equal(list[i].max,i<31?+max:undefined);
   });
 });
 
@@ -146,4 +143,13 @@ test("real f32 range endpoints survive snapshot staging while actual overflow is
   assert.deepEqual(stage(.01),[.01]);
   assert.throws(()=>stage(.801));
   assert.throws(()=>stage(.009));
+});
+
+test("current PI command defaults track the firmware bandwidth and motor constants",()=>{
+  const param=key=>Number(source("Moto.h").match(new RegExp("#define\\s+"+key+"\\s+\\(([\\d.]+)f\\)"))[1]);
+  const w=2*Math.PI*param("CUR_BW_DEF_HZ");
+  for(const [id,value] of [[0x40,w*param("M_4310_Ls")],[0x41,w*param("M_4310_Rs")/param("Cur_Loop_Fre")]]){
+    assert.ok(Math.abs(c.catalog.find(x=>x.id===id).defVal-value)<1e-6);
+  }
+  assert.deepEqual(window.TuneList.filter(x=>x.reserved).map(x=>x.key),["low_gain","vlow_gain"]);
 });

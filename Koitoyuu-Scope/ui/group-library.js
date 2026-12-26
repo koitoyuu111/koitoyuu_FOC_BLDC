@@ -13,7 +13,7 @@
   });
   function install(id,entry) {
     if(!Number.isInteger(id)||!entry?.name||!Array.isArray(entry.channels))return;
-    const local=id>=8,base=builtins[id];
+    const local=id>=builtins.length,base=builtins[id];
     const g=local ? {id,key:"custom_"+id,local:true,
       plots:[{id:"plot_1",title:"信号波形",height_weight:1,y_label:""}]} : structuredClone(base);
     g.shortName=entry.name;g.name=(local?"本地组 ":"组 ")+id+" · "+entry.name;
@@ -29,6 +29,7 @@
   function remember(p,name) {
     const g=groups.find(v=>v.key===p.operating_mode);
     if(!g) return;
+    config.builtinCount=builtins.length;
     config.items||={};
     const entry={name:name||g.shortName,channels:p.channels.map(c=>[c.name,c.unit])};
     config.items[g.id]=entry;
@@ -57,7 +58,7 @@
     dlg.querySelector("p").textContent=isLocal?
       "本地组只定义接收格式，切换时不下发电机命令。通道按数据帧顺序从 CH0 排列。":
       "4310 固件发送 CH0–CH11。别名标明原始字段，改名不会改变顺序。额外通道需数据源实际发送。";
-    name.value=create ? "自定义 "+(id-7) : g.shortName;
+    name.value=create ? "自定义 "+(id-builtins.length+1) : g.shortName;
     size.min=isLocal?1:12;size.value=create?12:original.length;
     el.auto.checked=auto();
     const rows=[];

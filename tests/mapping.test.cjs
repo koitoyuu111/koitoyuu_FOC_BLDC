@@ -24,10 +24,12 @@ const aliases = {
   "Cog_Bin()": "cog_bin", "Cog_BinsCovered()": "cog_cov", "Cog_Raw()": "cog_tbl",
   cog_hold_iq: "hold_iq", "foc_wrap_pi(Moto_EncTheta()-wt)": "ang_diff",
   "foc_wrap_2pi(SMO.theta_e-smo_zero_off-g_sl_align_off)": "smo_th",
-  "(cur_ang_src==CUR_ANG_SMO)?(SMO.n_rpm-rpm_dir):foc_wrap_pi(SMO.theta_e-smo_zero_off-g_sl_align_off-wt)": "sl_err"
+  "(cur_ang_src==CUR_ANG_SMO)?(SMO.n_rpm-rpm_dir):foc_wrap_pi(SMO.theta_e-smo_zero_off-g_sl_align_off-wt)": "sl_err",
+  IDN_dbg_st: "idn_st", "Ls*1000.0f": "Ls_mH", IDN_dbg_i1: "idn_v1",
+  IDN_dbg_i2: "idn_v2", IDN_dbg_iref: "idn_iref", IDN_dbg_lscnt: "idn_lscnt"
 };
 
-const groups = ["VF", "IF", "CUR", "SPD", "POS", "SL", "CALIB", "COG"];
+const groups = ["VF", "IF", "CUR", "SPD", "POS", "SL", "CALIB", "COG", "IDENTIFY"];
 for (const [id, name] of groups.entries()) {
   test("4310 VOFA_GRP_" + name + " maps all twelve firmware slots", () => {
     const key = "VOFA_GRP_" + name;
@@ -56,7 +58,7 @@ for (const [id, name] of groups.entries()) {
 
 test("speed gains, SMO diagnostics and calibration status use firmware units and codes", () => {
   const groups = foc.GROUPS;
-  assert.equal(groups.length, 8);
+  assert.equal(groups.length, 9);
   assert.equal(groups[3].channels[7][2], "A/(rpm·s)");
   assert.equal(groups[5].channels[2][2], "RPM 或 rad");
   assert.equal(groups[5].channels[6][2], "V");

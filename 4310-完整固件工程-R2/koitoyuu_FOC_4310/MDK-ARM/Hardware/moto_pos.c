@@ -11,9 +11,9 @@
 #include <math.h>
 
 /* ---- 位置外环的两级分频 ----
- * 位置外环 1 kHz = 4 kHz 速度内环 ÷ 4。s_pos_div 数的是【速度拍】，
+ * 位置外环 1 kHz = 10 kHz 速度内环 ÷ 10。s_pos_div 数的是【速度拍】，
  * 所以判据必须用 POS_LOOP_DIV / SPD_LOOP_DIV，不能直接比 POS_LOOP_DIV
- * （那会变成 100 个原始拍 = 5 ms = 200 Hz）。
+ * （那会变成 40 个原始拍 = 2 ms = 500 Hz）。
  * ⚠ 要求 POS_LOOP_DIV 是 SPD_LOOP_DIV 的整数倍。 */
 #if (POS_LOOP_DIV % SPD_LOOP_DIV) != 0
 #error "POS_LOOP_DIV 必须是 SPD_LOOP_DIV 的整数倍（位置环在速度拍上再分频）"
@@ -35,7 +35,7 @@ void Moto_Position_Loop(void)
     uint8_t do_speed;
     uint8_t do_pos;
 
-    /* 两级分频：位置外环 1 kHz、速度内环恢复 **4 kHz** */
+    /* 两级分频：位置外环 1 kHz、速度内环恢复 **10 kHz** */
     do_pos   = 0u;
     do_speed = (uint8_t)((++g_spd_div >= SPD_LOOP_DIV) ? 1u : 0u);
     if (do_speed != 0u)
@@ -43,8 +43,8 @@ void Moto_Position_Loop(void)
         g_spd_div = 0u;
         /* 位置外环：在【速度拍】上再分频。
          * ⚠ s_pos_div 数的是"速度拍"，不是原始拍 —— 所以判据是
-         * POS_LOOP_DIV/SPD_LOOP_DIV（20/5 = 4 个速度拍 = 20 个原始拍 = 1 ms），
-         * 不能直接比 POS_LOOP_DIV（那样会变成 100 个原始拍 = 5 ms = 200 Hz）。 */
+         * POS_LOOP_DIV/SPD_LOOP_DIV（20/2 = 10 个速度拍 = 20 个原始拍 = 1 ms），
+         * 不能直接比 POS_LOOP_DIV（那样会变成 40 个原始拍 = 2 ms = 500 Hz）。 */
         if (++s_pos_div >= POS_DIV_OF_SPD) { s_pos_div = 0u; do_pos = 1u; }
     }
 
@@ -127,10 +127,10 @@ void Moto_Position_Loop(void)
         M0_Param.pos_err = ang_e;
         M0_Param.ang_tgt = M0_Param.pos_ref;    /* ang_tgt 同步，通道兼容 */
         M0_Param.ang_on  = 1u;
-        M0_Param.spd_ref = spd_ref;             /* 交给速度内环保持，下面 4 kHz 沿用 */
+        M0_Param.spd_ref = spd_ref;             /* 交给速度内环保持，下面 10 kHz 沿用 */
     }
 
-    /* ============ 速度内环（4 kHz）============
+    /* ============ 速度内环（10 kHz）============
      * 非位置拍传 M0_Param.spd_ref 自己 → 沿用上一次位置环算出的目标。 */
     Moto_Speed_PI(M0_Param.spd_ref);
 }

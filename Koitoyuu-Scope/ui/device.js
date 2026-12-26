@@ -2,7 +2,13 @@
 window.createDevice=function({invoke,listen,switchPage,cancelReconnect,ports,queryHardware,openSlice,showToast}){
   const $=id=>document.getElementById(id), all=s=>document.querySelectorAll(s);
   const fields=window.TuneList, writable=fields.filter(f=>f.min!=null).length;
-  const groups=["全部参数",...new Set(fields.map(p=>p.group)),"已修改"];
+  const adjustable=fields.filter(f=>f.min!=null&&!f.reserved).length;
+  const rawGroups=[...new Set(fields.map(p=>p.group))];
+  const motorIdx=rawGroups.indexOf("电机参数");
+  if(motorIdx>0)rawGroups.unshift(rawGroups.splice(motorIdx,1)[0]);
+  const groups=["全部参数",...rawGroups,"已修改"];
+  const idxOf=key=>fields.findIndex(f=>f.key===key);
+  const iKp=idxOf("cur_kp"), iKi=idxOf("cur_ki"), iBw=idxOf("cur_bw"), iRs=idxOf("Rs"), iLs=idxOf("Ls"), iTs=idxOf("Ts");
   let epoch=null, streaming=false, busy=false, board=null, group=0;
   let mode="dap", image=null, flashing=false;
   const rows=[];
@@ -40,14 +46,32 @@ window.createDevice=function({invoke,listen,switchPage,cancelReconnect,ports,que
     const cell=(text)=>{const c=document.createElement("td");c.textContent=text;tr.append(c);return c;};
     const label=cell(f.name), sub=document.createElement("small");sub.textContent=f.group+"  /  "+f.key;label.append(sub);
     tr.append(val);
-    const target=cell(i<writable?"":"只读");
-    if(i<writable){
+    const target=cell(f.reserved?"兼容保留 · 不参与控制":i<writable?"":"只读");
+    if(i<writable&&!f.reserved){
       input.type="number";input.min=f.min;input.max=f.max;input.step=f.key.endsWith("_en")?1:"any";
       input.disabled=true;input.dataset.param=f.key;input.setAttribute("aria-label",f.name);
-      input.oninput=update;
+      input.oninput=()=>{
+        if(board){
+          const rs=rows[iRs]?.input.valueAsNumber, ls=rows[iLs]?.input.valueAsNumber, ts=board.values[iTs]||5e-5;
+          if(f.key==="cur_bw" || f.key==="Rs" || f.key==="Ls"){
+            const bw=rows[iBw]?.input.valueAsNumber;
+            if(Number.isFinite(bw)&&bw>=20&&bw<=2000&&Number.isFinite(rs)&&rs>0&&Number.isFinite(ls)&&ls>0){
+              if(iKp>=0)rows[iKp].input.value=fmt(Math.fround(2*Math.PI*bw*ls));
+              if(iKi>=0)rows[iKi].input.value=fmt(Math.fround(2*Math.PI*bw*rs*ts));
+            }
+          }else if(f.key==="cur_kp" && iBw>=0){
+            const kp=input.valueAsNumber;
+            if(Number.isFinite(kp)&&Number.isFinite(ls)&&ls>1e-5){
+              const bw=Math.max(20,Math.min(2000,kp/(2*Math.PI*ls)));
+              rows[iBw].input.value=fmt(Math.fround(bw));
+            }
+          }
+        }
+        update();
+      };
       target.append(input);
     }
-    cell(f.unit||"—");cell(i<writable?f.min+" ～ "+f.max:"—");
+    cell(f.unit||"—");cell(i<writable&&!f.reserved?f.min+" ～ "+f.max:"—");
     $("devRows").append(tr);rows.push({tr,val,input,f});
   });
   function filter(){
@@ -63,11 +87,11 @@ window.createDevice=function({invoke,listen,switchPage,cancelReconnect,ports,que
   function render(){
     $("devVersion").textContent=board?"App "+board.version:"未读取";
     $("devStop").textContent=!board?"待确认":board.stopped?"已停机":"运行或受限";
-    $("devStored").textContent=!board?"未读取":!board.stored?"暂无副本":("第 "+board.generation+" 版 · "+(board.matched?"一致":"与 RAM 不同"));
+    $("devStored").textContent=!board?"未读取":board.legacy?"已加载 3.0 记录 · 尚未另存":!board.stored?"暂无副本":("第 "+board.generation+" 版 · "+(board.matched?"一致":"与 RAM 不同"));
     rows.forEach(({val,input,f},i)=>{
       const n=board?.values[i];
       val.textContent=n==null?"—":window.CurveProbe.fmt(n);val.title=n==null?"":fmt(n);
-      if(i<writable){
+      if(i<writable&&!f.reserved){
         // Preserve the original float on an untouched field.
         input.value=n==null?"":fmt(n);input.dataset.original=input.value;
       }
@@ -79,6 +103,7 @@ window.createDevice=function({invoke,listen,switchPage,cancelReconnect,ports,que
     let invalid=false;
     for(let i=0;i<writable;i++){
       const {input,tr}=rows[i];
+      if(fields[i].reserved){values.push(board?.values[i]);continue;}
       const v=input.value===input.dataset.original?board?.values[i]:input.valueAsNumber;
       const dirty=!!board && Math.fround(v)!==Math.fround(board.values[i]);
       if(dirty)changed.push(i);
@@ -92,7 +117,7 @@ window.createDevice=function({invoke,listen,switchPage,cancelReconnect,ports,que
   }
   function update(){
     const {changed,invalid}=edits();
-    $("devCount").textContent=invalid?"有无效值":changed.length?changed.length+" 项待应用":writable+" 项可调 · "+(fields.length-writable)+" 项只读";
+    $("devCount").textContent=invalid?"有无效值":changed.length?changed.length+" 项待应用":adjustable+" 项可调 · "+(fields.length-adjustable)+" 项只读（含 2 项兼容保留）";
     $("devRead").disabled=busy;
     $("devSnapshot").disabled=busy||!board;
     journal.sync(board,busy);
@@ -112,7 +137,7 @@ window.createDevice=function({invoke,listen,switchPage,cancelReconnect,ports,que
       if(ram!==!!changed.length)return;
       const text=ram?changed.map(i=>fields[i].name+"    "+fmt(old.values[i])+" → "+values[i]+" "+fields[i].unit).join("\n")+
         "\n\n仅更新运行内存。请核对电机参数与增益后再使能。":
-        "将当前 RAM 中的 "+writable+" 项整定值写入独立 Flash 页，下次上电自动加载。运动目标、使能状态、零点和齿槽表不写入此页。\n\n请保持停机和供电。";
+        "将当前 RAM 中的 "+adjustable+" 项整定值及 2 个兼容字段写入独立 Flash 页，下次上电自动加载。运动目标、使能状态、零点和齿槽表不写入此页。\n\n请保持停机和供电。";
       if(!await ask(ram?"应用 "+changed.length+" 项参数":"永久保存算法参数",text,ram?"确认应用到 RAM":"确认写入 Flash"))return;
     }
     if(ep!==epoch||old!==board)return;
@@ -122,6 +147,12 @@ window.createDevice=function({invoke,listen,switchPage,cancelReconnect,ports,que
       if(ep!==epoch)return;
       if(reply.values?.length!==fields.length||!reply.values.every(Number.isFinite))throw Error("应答数据不完整");
       board={...reply,readAt:Date.now()};render();
+      for(const [id,i] of [["focInpCurBw",iBw],["focInpCurKp",iKp],["focInpCurKi",iKi]]){
+        const input=$(id);
+        if(input&&Number.isFinite(board.values[i]))input.value=fmt(board.values[i]);
+      }
+      const wbBw=$("wbCurBwInp");
+      if(wbBw && iBw>=0 && Number.isFinite(board.values[iBw])) wbBw.value=fmt(Math.round(board.values[iBw]*10)/10);
       msg(action==="flash"?"已写入 Flash，板端回读一致。":action==="ram"?"RAM 已更新并回读。需要断电保留时，另点「永久写入 Flash」。":
         "读取成功 · "+new Date().toLocaleTimeString()+(reply.stopped?" · 保存前请核对全部参数。":" · 请停机后重新读取再修改。"));
     }catch(e){
@@ -199,10 +230,12 @@ window.createDevice=function({invoke,listen,switchPage,cancelReconnect,ports,que
     stage:async saved=>{
       const current=board;
       if(!current||busy||saved.version!==current.version)return;
-      const values=window.ExperimentJournal.draft(saved,fields.slice(0,writable));
+      const editable=fields.slice(0,writable).filter(f=>!f.reserved);
+      const values=window.ExperimentJournal.draft(saved,editable);
       if(edits().changed.length && !await ask("覆盖拟修改值","当前未应用的编辑将替换为所选快照，板端保持不变。","替换草稿"))return;
       if(board!==current||busy)return;
-      values.forEach((v,i)=>{
+      values.forEach((v,j)=>{
+        const i=idxOf(editable[j].key);
         const input=rows[i].input;
         input.value=Math.fround(v)===Math.fround(current.values[i]) ? input.dataset.original : String(v);
       });

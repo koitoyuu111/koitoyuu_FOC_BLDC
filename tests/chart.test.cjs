@@ -326,3 +326,14 @@ test("moving trace retains first click and freezes original time window",()=>{
   equal(chart.pins[0].t,.2);
   assert.equal(calls[0][0],"freeze");
 });
+
+test("off-curve double click picks nearest visible vertex in screen coordinates",()=>{
+  const a={key:"CH1",t:[4,98],y:[70,80],xOf:x=>x,yOf:y=>y,box:{x:0,y:0,w:100,h:100}};
+  const b={...a,key:"CH0",t:[1,56,101],y:[30,5,42]};
+  const p=probe.closest([a,b],90,39);
+  assert.equal(p.key,"CH1");
+  assert.equal(p.t,98);
+  assert.equal(probe.fmt(12.3456789),"12.35");
+  assert.equal(probe.fmt(0.000002),"2e-6");
+  assert.equal(probe.fmt(321.00002),"321");
+});

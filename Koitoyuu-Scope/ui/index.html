@@ -111,7 +111,7 @@
       </div>
       <div class="tb-group ko-mode">
         <span class="tb-label">上报组</span>
-        <select id="selMode" style="width:136px" title="切换 koitoyuu 4310 固件 8 组 VOFA 通道（自动发送 0x31 并切换12通道映射）">
+        <select id="selMode" style="width:136px" title="切换 koitoyuu 4310 固件 9 组 VOFA 通道（自动发送 0x31 并切换12通道映射）">
           <option value="grp_0">组0: V/F 开环</option>
           <option value="grp_1">组1: I/F 强拖</option>
           <option value="grp_2">组2: 电流环整定</option>
@@ -120,6 +120,7 @@
           <option value="grp_5">组5: 无感 SMO</option>
           <option value="grp_6">组6: 零点校准</option>
           <option value="grp_7">组7: 齿槽标定</option>
+          <option value="grp_8">组8: 参数辨识</option>
         </select>
       </div>
 
@@ -285,7 +286,7 @@
                 <div class="dev-table"><table><thead><tr><th>参数</th><th>板端读数</th><th>拟修改值</th><th>单位</th><th>允许范围</th></tr></thead><tbody id="devRows"></tbody></table></div>
               </section>
             </div>
-            <footer><span id="devMsg" role="status">连接 App 3.0.0 后读取。修改先应用到 RAM，断电后恢复已保存的值。</span>
+            <footer><span id="devMsg" role="status">连接 App 3.1.0 后读取。修改先应用到 RAM，断电后恢复已保存的值。</span>
               <button class="btn" id="devReset" disabled>撤销编辑</button><button class="btn btn-primary" id="devApply" disabled>应用到 RAM</button>
               <button class="btn btn-danger-outline" id="devSave" disabled>永久写入 Flash</button>
             </footer>
@@ -353,6 +354,12 @@
           <div class="wb-toolbar">
             <button class="btn" id="newWorkspace" title="在当前组新建工作区">＋ 工作区</button>
             <label class="wb-workspace">工作区<select id="wbWorkspace" title="切换工作区及上报组，不切换电机模式"></select></label>
+            <div class="wb-bw-bar" style="display:flex;align-items:center;gap:4px;padding:0 6px;border-left:1px solid var(--border);border-right:1px solid var(--border)" title="在任意工作区直接下发电流环带宽 0x44 (20~2000 Hz)">
+              <span class="tb-label">电流带宽</span>
+              <input id="wbCurBwInp" class="mono" type="number" min="20" max="2000" step="any" value="800" style="width:62px;height:24px;padding:0 5px;font-size:11.5px" />
+              <span class="tb-label">Hz</span>
+              <button class="btn" id="wbCurBwSend" style="height:24px;padding:0 8px;font-size:11.5px">设</button>
+            </div>
             <div class="wb-tabs-wrap">
               <div id="wbPageTabs" style="display:flex;gap:4px"></div>
             </div>
@@ -451,6 +458,7 @@
                     <option value="5">组5: 无感 SMO (smo_th / wt / err / smo_rpm,rpm / E_mag / pll / lock)</option>
                     <option value="6">组6: 零点校准 (theta_off / dir / calib_ok,res / ang_diff / Id,Iq)</option>
                     <option value="7">组7: 齿槽标定 (cog_st / bad / raw,amp,comp / bin,cov / pos_err)</option>
+                    <option value="8">组8: 参数辨识 (idn_st / res / Id,Iq / Ud,Uq / Rs,Ls / V1,V2 / i_ref / cnt)</option>
                   </select>
                 </div>
               </div>
@@ -512,22 +520,22 @@
                 <div class="foc-param-grid">
                   <div class="foc-param-item">
                     <span class="tb-label">电流带宽 (0x44)</span>
-                    <input type="number" id="focInpCurBw" class="mono" value="100" step="10" />
+                    <input type="number" id="focInpCurBw" class="mono" value="800" step="10" />
                     <button class="btn" data-foc-send-input="focInpCurBw" data-foc-cmd="44" data-foc-label="电流环带宽 Hz">设</button>
                   </div>
                   <div class="foc-param-item">
                     <span class="tb-label">转速低通 (0x33)</span>
-                    <input type="number" id="focInpLpfFc" class="mono" min="50" max="2000" value="500" step="5" />
+                    <input type="number" id="focInpLpfFc" class="mono" min="50" max="2000" value="280" step="5" />
                     <button class="btn" data-foc-send-input="focInpLpfFc" data-foc-cmd="33" data-foc-label="转速低通fc Hz">设</button>
                   </div>
                   <div class="foc-param-item">
                     <span class="tb-label">电流 Kp (0x40)</span>
-                    <input type="number" id="focInpCurKp" class="mono" value="3.34" step="0.1" />
+                    <input type="number" id="focInpCurKp" class="mono" value="10.45522" step="any" />
                     <button class="btn" data-foc-send-input="focInpCurKp" data-foc-cmd="40" data-foc-label="电流环Kp">设</button>
                   </div>
                   <div class="foc-param-item">
                     <span class="tb-label">电流 Ki (0x41)</span>
-                    <input type="number" id="focInpCurKi" class="mono" value="0.168" step="0.01" />
+                    <input type="number" id="focInpCurKi" class="mono" value="1.3144424" step="any" />
                     <button class="btn" data-foc-send-input="focInpCurKi" data-foc-cmd="41" data-foc-label="电流环Ki">设</button>
                   </div>
                   <div class="foc-param-item">

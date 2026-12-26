@@ -25,8 +25,8 @@
 #define SMO_STOP_N              (4000u)     /* 拍 200 ms */
 
 /* 电机参数（与 Moto.h 第五节保持一致） */
-#define SMO_RS_DEF              (5.35f)     /* 相电阻 Ω */
-#define SMO_LS_DEF              (0.00532f)  /* 相电感 H */
+#define SMO_RS_DEF              (5.23f)     /* 相电阻 Ω */
+#define SMO_LS_DEF              (0.00208f)  /* 相电感 H = 2.08 mH */
 #define SMO_FLUX_DEF            (0.01033f)  /* 永磁磁链 ψf Wb */
 #define SMO_Pole                (14.0f)     /* 极对数 */
 

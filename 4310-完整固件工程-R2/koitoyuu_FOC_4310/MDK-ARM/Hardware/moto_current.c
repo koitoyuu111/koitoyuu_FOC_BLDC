@@ -299,14 +299,29 @@ void Moto_Current_Loop(void)
         s_iq_ref = Cur_Slew(s_iq_ref, iq_ref, step);
     }
 
-    /* ④b 齿槽 / 摩擦前馈（加）---- */
+    /* ④b 齿槽 / 摩擦前馈：仅在 50 rpm 以下开启（40~50 rpm 线性淡出防临界抖动，≥50 rpm 归零）---- */
 #if COG_ENABLE
-    if ((M0_Param.cog_en != 0u) && (M0_Param.cog_cal == 0u))
+    if ((M0_Param.cog_en != 0u) && (M0_Param.cog_cal == 0u) &&
+        (M0_Param.cur_ang_src == CUR_ANG_ENC))
     {
-        float comp = Cog_Comp();
-        if (comp >  COG_MAX_COMP_A) { comp =  COG_MAX_COMP_A; }
-        if (comp < -COG_MAX_COMP_A) { comp = -COG_MAX_COMP_A; }
-        M0_Param.cog_comp = comp;
+        const float abs_rpm = fabsf(g_enc.rpm);
+        if (abs_rpm < COG_MAX_RPM)
+        {
+            float scale = 1.0f;
+            float comp;
+            if (abs_rpm > COG_FADE_RPM)
+            {
+                scale = (COG_MAX_RPM - abs_rpm) / (COG_MAX_RPM - COG_FADE_RPM);
+            }
+            comp = Cog_Comp() * scale;
+            if (comp >  COG_MAX_COMP_A) { comp =  COG_MAX_COMP_A; }
+            if (comp < -COG_MAX_COMP_A) { comp = -COG_MAX_COMP_A; }
+            M0_Param.cog_comp = comp;
+        }
+        else
+        {
+            M0_Param.cog_comp = 0.0f;
+        }
     }
     else
     {
@@ -324,15 +339,13 @@ void Moto_Current_Loop(void)
     M0_Param.Uq = Cur_PI(iq_ref, M0_Param.Iq,
                          M0_Param.cur_kp, M0_Param.cur_ki, &M0_Param.cur_i_q, ulim);
 
-    /* ⑤b 解耦前馈 + 反电势前馈（加，Moto.h 的 CUR_FF_ENABLE 开关）---- */
+    /* ⑤b 解耦前馈 + 反电势前馈（仅保留转速相关项，不叠 Rs·i_ref 以免与极点零点对消 PI 重复引入超调零点）---- */
 #if CUR_FF_ENABLE
     {
         const float we  = M0_Param.w;               /* 电角速度 rad/s */
-        /* 前馈要按【真正要流的电流】算 —— 加上齿槽补偿后的值，
-         * 否则 R·Iq 那一项会少算 cog_comp 对应的一点点压降。 */
         const float iqr = iq_ref, idr = id_ref;
-        M0_Param.Uq += M0_Param.Rs * iqr + we * (M0_Param.Ls * idr + MOTOR_PSI_F);
-        M0_Param.Ud += M0_Param.Rs * idr - CUR_FF_DECOUPLE_SIGN * we * M0_Param.Ls * iqr;
+        M0_Param.Uq += we * (M0_Param.Ls * idr + MOTOR_PSI_F);
+        M0_Param.Ud += -CUR_FF_DECOUPLE_SIGN * we * M0_Param.Ls * iqr;
     }
 #endif
 
@@ -445,11 +458,9 @@ invalid:
     Moto_Set_State(moto_Stop);
 }
 
-/* 仅在停机时启动。先清本次测量的私有状态，最后发布 Calib，避免首拍竞争。 */
-void Moto_Calib_Restart(void)
+/* 停止采样或重新校准时撤销旧结果，禁止跨初始化复用。 */
+void Moto_InvalidateCurrentOffset(void)
 {
-    if ((M0_Param.State != moto_Stop) || (Moto_SamplingReady() == 0u) ||
-        (Vofa_ProtoStopPending() != 0u)) { return; }
     s_offset_ready = 0u;
     s_offset_count = 0u;
     s_offset_a = 0u;
@@ -457,5 +468,13 @@ void Moto_Calib_Restart(void)
 #if IC_SOURCE_DIRECT
     s_offset_c = 0u;
 #endif
+}
+
+/* 仅在停机时启动。先清本次测量的私有状态，最后发布 Calib，避免首拍竞争。 */
+void Moto_Calib_Restart(void)
+{
+    if ((M0_Param.State != moto_Stop) || (Moto_SamplingReady() == 0u) ||
+        (Vofa_ProtoStopPending() != 0u)) { return; }
+    Moto_InvalidateCurrentOffset();
     Moto_Set_State(moto_Calib);
 }

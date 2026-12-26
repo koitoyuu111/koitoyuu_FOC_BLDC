@@ -7,9 +7,9 @@ use std::{
     time::{Duration, Instant},
 };
 
-const WRITABLE: usize = 29;
-const TOTAL: usize = 40;
-const VERSION: u32 = 30000;
+const WRITABLE: usize = 31;
+const TOTAL: usize = 45;
+const VERSION: u32 = 30100;
 static SERIAL: AtomicU32 = AtomicU32::new(1);
 
 fn crc(words: impl Iterator<Item = u32>) -> u32 {
@@ -80,7 +80,7 @@ impl TelemetryEngine {
                 thread::sleep(Duration::from_millis(3));
             }
         }
-        Err("未收到有效参数应答。请检查 App 3.0.0 和 USB JustFloat 连接，再重新读取".into())
+        Err("未收到有效参数应答。请检查 App 3.1.0 和 USB JustFloat 连接，再重新读取".into())
     }
     fn tune_read(&self, ep: u64) -> Result<(Vec<f32>, u32, u32), String> {
         let token = SERIAL.fetch_add(1, Ordering::Relaxed) % 131070 + 1;
@@ -130,6 +130,9 @@ impl TelemetryEngine {
             {
                 return Err("请先应用到 RAM 并核对回读".into());
             }
+            if values[25..27] != before[25..27] {
+                return Err("旧版低速倍率仅供兼容，不能修改".into());
+            }
             let tx = if flash { 2 } else { 1 };
             let barrier = || {
                 let token = SERIAL.fetch_add(1, Ordering::Relaxed) % 131070 + 1;
@@ -158,7 +161,7 @@ impl TelemetryEngine {
             }
         }
         Ok(
-            json!({"version":"3.0.0","values":data,"stopped":flags&1!=0,"stored":flags&2!=0,"matched":flags&4!=0,"generation":generation}),
+            json!({"version":"3.1.0","values":data,"stopped":flags&1!=0,"stored":flags&2!=0,"legacy":flags&8!=0,"matched":flags&4!=0,"generation":generation}),
         )
     }
 }
@@ -169,7 +172,7 @@ mod tests {
     use crate::engine::HybridJustFloatParser;
     #[test]
     fn tune_reply_split_and_crc() {
-        let mut words = vec![9, 254, 1, 30000, 3, 100, 40, 2, 3, 4, 5, 0xffff0000];
+        let mut words = vec![9, 254, 1, 30100, 3, 100, 45, 2, 3, 4, 5, 0xffff0000];
         words.push(crc(words.iter().copied()));
         assert!(check_packet(&words));
         let msg = format!(

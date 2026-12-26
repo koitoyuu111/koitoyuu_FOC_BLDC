@@ -270,7 +270,7 @@ fn main() {
             assert_eq!(p.foc_status, Some(vec![999999,3,0,8191,0,0,2,128,2,3,u32::MAX,87522,1418]));
         }
     }
-    let tune = b"\n@4310,1,254,0,30000,1,0,40,1084227584,1048576000,981668463,0,1008981770,2638392384\n";
+    let tune = b"\n@4310,1,254,0,30100,1,0,45,1084227584,1048576000,981668463,0,1008981770,856540850\n";
     for width in 1..=tune.len() {
         let mut p = HybridJustFloatParser::new(Some(12));
         p.foc_enabled = true;
@@ -336,11 +336,11 @@ test("4310 handshake corrects a saved group 5 to board group 0 without changing 
     setTimeout(){return 1;},clearTimeout(){}};
   runInNewContext(source('ui/foc4310.js'),context);
   runInNewContext(source('ui/group-library.js'),context);
-  const foc=context.window.Foc4310;
   assert.equal(context.window.SignalGroups.auto(),false);
   mem.set("flux3.signal-groups.v1",JSON.stringify({auto:true}));
   runInNewContext(source('ui/group-library.js'),context);
   assert.equal(context.window.SignalGroups.auto(),true);
+  const foc=context.window.Foc4310;
   let profile={status_decode:{},workbench_pages:[]};
   foc.applyGroupToProfile(profile,5);
   assert.equal(profile.channels[0].alias,"smo_th");
@@ -373,8 +373,12 @@ test("4310 handshake corrects a saved group 5 to board group 0 without changing 
   assert.equal(profile.channels[0].alias,"ol_fe");
   assert.equal(foc.GROUPS[0].shortName,"开环实验");
   const count=calls.length;
-  profile.operating_mode="custom_8";
+  profile.operating_mode="custom_9";
   ctrl.updateLink(null);
   ctrl.updateLink([34,null]);
   assert.equal(calls.length,count);
+  await ctrl.switchVofaGroup(8,true);
+  assert.equal(profile.operating_mode,"grp_8");
+  assert.equal(profile.channels[0].alias,"idn_st");
+  assert.equal(profile.channels[7].alias,"Ls_mH");
 });

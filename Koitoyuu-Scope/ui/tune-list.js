@@ -1,10 +1,10 @@
-// Ordered exactly as Hardware/tune.def. Protocol 30000.
+// Ordered exactly as Hardware/tune.def. Protocol 30100.
 window.TuneList=[
 {"group":"电流环","key":"cur_kp","name":"电流 Kp","unit":"V/A","min":0,"max":200},
 {"group":"电流环","key":"cur_ki","name":"电流 Ki × Ts","unit":"V/A","min":0,"max":50},
 {"group":"速度环","key":"spd_kp","name":"速度 Kp","unit":"A/rpm","min":0,"max":1},
 {"group":"速度环","key":"spd_ki","name":"速度 Ki","unit":"A/(rpm·s)","min":0,"max":5},
-{"group":"速度环","key":"spd_iq_max","name":"输出电流上限","unit":"A","min":0.01,"max":0.8},
+{"group":"速度环","key":"spd_iq_max","name":"输出电流上限","unit":"A","min":0.01,"max":1.2},
 {"group":"速度环","key":"lp","name":"编码器低通截止","unit":"Hz","min":50,"max":2000},
 {"group":"角度辅助","key":"ang_en","name":"角度辅助开关","unit":"","min":0,"max":1},
 {"group":"角度辅助","key":"ang_kp","name":"角度 Kp","unit":"rpm/rad","min":0,"max":5000},
@@ -24,13 +24,15 @@ window.TuneList=[
 {"group":"SMO / PLL","key":"pll_ki","name":"PLL Ki","unit":"","min":100,"max":30000},
 {"group":"SMO / PLL","key":"sl_auto_en","name":"无感自动切换","unit":"","min":0,"max":1},
 {"group":"SMO / PLL","key":"smo_en","name":"观测器开关","unit":"","min":0,"max":1},
-{"group":"电机与采样","key":"DC","name":"母线设定","unit":"V","min":5.1,"max":59.9},
-{"group":"速度环","key":"low_gain","name":"低速增益倍率","unit":"×","min":1,"max":6},
-{"group":"速度环","key":"vlow_gain","name":"超低速增益倍率","unit":"×","min":1,"max":6},
-{"group":"电机与采样","key":"Rs","name":"相电阻","unit":"Ω","min":0.11,"max":49},
-{"group":"电机与采样","key":"Ls","name":"相电感","unit":"H","min":0.00011,"max":0.099},
-{"group":"电机与采样","key":"Pole","name":"极对数","unit":""},
-{"group":"电机与采样","key":"Ts","name":"电流周期","unit":"s"},
+{"group":"电机参数","key":"DC","name":"母线设定","unit":"V","min":5.1,"max":59.9},
+{"group":"速度环","key":"low_gain","reserved":true,"name":"低速增益倍率","unit":"×","min":1,"max":6},
+{"group":"速度环","key":"vlow_gain","reserved":true,"name":"超低速增益倍率","unit":"×","min":1,"max":6},
+{"group":"电机参数","key":"Rs","name":"相电阻","unit":"Ω","min":0.11,"max":49},
+{"group":"电机参数","key":"Ls","name":"相电感","unit":"H","min":0.00011,"max":0.099},
+{"group":"电流环","key":"cur_bw","name":"电流环带宽","unit":"Hz","min":20,"max":2000},
+{"group":"速度环","key":"spd_beta","name":"比例权重 β","unit":"","min":0,"max":1},
+{"group":"电机参数","key":"Pole","name":"极对数","unit":""},
+{"group":"电机参数","key":"Ts","name":"电流周期","unit":"s"},
 {"group":"电流环","key":"Id_tgt","name":"Id 目标","unit":"A"},
 {"group":"电流环","key":"Iq_tgt","name":"Iq 目标","unit":"A"},
 {"group":"速度环","key":"spd_target_rpm","name":"目标转速","unit":"rpm"},
@@ -39,5 +41,8 @@ window.TuneList=[
 {"group":"编码器与校准","key":"theta_off","name":"电角零点","unit":"rad"},
 {"group":"编码器与校准","key":"enc_dir","name":"编码器方向","unit":""},
 {"group":"编码器与校准","key":"calib_ok","name":"校准有效","unit":""},
-{"group":"齿槽补偿","key":"cog_en","name":"补偿开关","unit":""}
+{"group":"齿槽补偿","key":"cog_en","name":"补偿开关","unit":""},
+{"group":"电机参数","key":"flux","name":"永磁磁链","unit":"Wb"},
+{"group":"电机参数","key":"kt","name":"转矩常数","unit":"N·m/A"},
+{"group":"电机参数","key":"cur_fre","name":"控制频率","unit":"Hz"}
 ];

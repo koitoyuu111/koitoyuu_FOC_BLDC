@@ -71,7 +71,7 @@ enum VOFA_CmdId
     CMD_IQ_TGT          = 0x21,     /* Iq 目标 A */
 
     CMD_ENC_EN          = 0x30,     /* 编码器使能 >=0.5 开 */
-    CMD_VOFA_GRP        = 0x31,     /* 显示组 0=VF 1=IF 2=电流 3=速度 4=位置 5=无感 6=校准 7=齿槽 */
+    CMD_VOFA_GRP        = 0x31,     /* 显示组 0=VF 1=IF 2=电流 3=速度 4=位置 5=无感 6=校准 7=齿槽 8=参数辨识 */
     CMD_SPD_EN          = 0x32,     /* 速度外环开关 */
     CMD_ENC_WIN         = 0x33,     /* 转速低通截止 Hz */
     CMD_ANG_KP          = 0x34,     /* 角度环 P: rpm/rad */
@@ -104,6 +104,8 @@ enum VOFA_CmdId
     CMD_ENC_DIR         = 0x5F,     /* 编码器方向 ±1 */
 
     CMD_STSPIN_STAT     = 0x60,     /* 驱动故障状态 */
+    CMD_CLEAR_FAULT     = 0x61,     /* 仅停机且参数为 1 时清驱动故障 */
+    CMD_DIAG_QUERY      = 0x62,     /* 只读详细启动/驱动/复位诊断（不切组、不解急停） */
     CMD_IF_START        = 0x63,     /* I/F 强拖启动 */
     CMD_IF_RPM          = 0x64,     /* I/F 目标转速 rpm */
     CMD_IF_STOP         = 0x65,     /* I/F 退出 */
@@ -115,9 +117,9 @@ enum VOFA_CmdId
     CMD_PLL_KI          = 0x6B,     /* PLL Ki 带宽 */
     CMD_SL_AUTO         = 0x6C,     /* 无感自动切换开关 */
     CMD_VOFA_LINK       = 0x6D,     /* 上行通道 0=串口 1=USB 2=两者 */
-    CMD_CLEAR_FAULT     = 0x61,     /* 仅停机且参数为 1 时清驱动故障 */
-    CMD_HW_QUERY        = 0x6F,     /* 只读硬件状态，不切组，不清锁存 */
     CMD_STATUS_QUERY    = 0x6E,     /* USB 应答含查询号、模式与实际状态 */
+    CMD_HW_QUERY        = 0x6F,     /* 只读硬件状态，不切组，不清锁存 */
+    CMD_DRIVER_REINIT   = 0x75,     /* 仅停机、无急停且参数为 1 时受控重初始化（绝不自启动电机） */
     CMD_EMERGENCY       = VOFA_ESTOP_ID      /* 急停 */
 };
 
@@ -130,6 +132,9 @@ extern volatile uint8_t  VOFA_CogState;     /* 齿槽表状态 COG_ST_* */
 extern volatile uint8_t  VOFA_CogBad;       /* 标定失败作废 bin 数 */
 extern volatile float    VOFA_CogRaw;       /* 标定实时保持电流 Iq A */
 extern volatile float    VOFA_CogAmp;       /* 补偿峰值 A */
+void VOFA_DiscardPendingSample(void);
+extern volatile uint8_t  VOFA_DiagReq;      /* 0x62 只读详细诊断输出请求（主循环消费） */
+extern volatile uint8_t  VOFA_ReinitReq;    /* 0x75 受控重新初始化请求（主循环消费） */
 
 
 /* ============================================================================

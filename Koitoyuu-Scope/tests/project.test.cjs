@@ -49,3 +49,43 @@ test("offline gate, backup and storage rollback",async()=>{
     assert.deepEqual({...store},orig);
   }
 });
+
+test("3.0 local groups, chart visibility, active page and controls move together",async()=>{
+  const {doc,store,active}=fixture();
+  const entry=name=>({name,channels:[["rpm","rpm"]]});
+  doc.groups.items={8:entry("old8"),9:entry("old9")};
+  doc.profile.operating_mode="custom_8";
+  doc.layouts.custom_9=doc.layouts.grp_0;
+  doc.views["flux3.activePage.custom_8"]="main";
+  doc.views["flux3.chart.custom_9.scope.plot_1.channels"]={CH0:false};
+  const orig=structuredClone(doc), migrated=p.upgrade(doc);
+  assert.deepEqual(doc,orig);assert.equal(p.upgrade(migrated),migrated);
+  assert.equal(p.validate(doc).size,11);
+  assert.equal(migrated.groups.items[9].name,"old8");
+  assert.equal(migrated.groups.items[10].name,"old9");
+  assert.deepEqual(migrated.layouts.custom_10,doc.layouts.custom_9);
+  assert.equal(migrated.views["flux3.activePage.custom_9"],"main");
+  assert.deepEqual(migrated.views["flux3.chart.custom_10.scope.plot_1.channels"],{CH0:false});
+  let result;
+  await p.apply(doc,active,store,{offline:async()=>{},file:async()=>{},save:async v=>{result=v}});
+  assert.equal(result.operating_mode,"custom_9");
+  assert.deepEqual(result.workbench_pages,doc.profile.workbench_pages);
+  assert.equal(JSON.parse(store["flux3.signal-groups.v1"]).items[10].name,"old9");
+  doc.layouts.grp_8=doc.layouts.grp_0;
+  assert.throws(()=>p.validate(doc),/组 8/);
+});
+test("local upgrade is reversible on save failure and never shifts group 8 twice",async()=>{
+  const {store,active}=fixture();
+  active.operating_mode="custom_8";
+  store["flux3.signal-groups.v1"]=JSON.stringify({items:{8:{name:"old",channels:[["a","A"]]}}});
+  store["flux3.activePage.custom_8"]="main";
+  const orig={...store};
+  await assert.rejects(p.migrateLocal(active,store,async()=>{throw Error("disk")}));
+  assert.deepEqual({...store},orig);
+  assert.ok(await p.migrateLocal(active,store,async v=>{active.operating_mode=v.operating_mode}));
+  assert.equal(active.operating_mode,"custom_9");
+  assert.ok(!await p.migrateLocal(active,store,async()=>assert.fail()));
+  const {doc}=fixture();
+  doc.profile.operating_mode="grp_8";
+  assert.equal(p.upgrade(doc),doc);
+});

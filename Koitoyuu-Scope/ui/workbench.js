@@ -128,13 +128,15 @@
     let modalEl = null;
     // Report groups do not select a motor mode. Only write from an explicit Send click.
     const tuning = [
-      [[0x10,"电频率","Hz",-500,500],[0x11,"升频斜率","Hz/s",0.1,200],[0x13,"低频补偿","V",0,4]],
-      [[0x64,"强拖目标","RPM",-1499,1499],[0x68,"强拖 Iq","A",0.1,1.2],[0x69,"升频斜率","RPM/s",1,100]],
+      [[0x10,"电频率","Hz",-500,500],[0x11,"升频斜率","Hz/s",0.1,200],[0x13,"低频补偿","V",0,4],[0x44,"电流带宽","Hz",20,2000]],
+      [[0x64,"强拖目标","RPM",-1499,1499],[0x68,"强拖 Iq","A",0.1,1.2],[0x69,"升频斜率","RPM/s",1,100],[0x44,"电流带宽","Hz",20,2000]],
       [[0x20,"Id 目标","A",-1.5,1.5],[0x21,"Iq 目标","A",-1.5,1.5],[0x44,"电流带宽","Hz",20,2000]],
-      [[0x15,"目标转速","RPM",-1500,1500],[0x46,"速度 Kp","A/rpm",0,1],[0x47,"速度 Ki","A/(rpm·s)",0,5]],
-      [[0x59,"位置 Kp","rpm/rad",10,5000],[0x5A,"限速","RPM",5,2000]],
-      [[0x64,"无感目标","RPM",-1499,1499],[0x6A,"PLL Kp","",1,500],[0x6B,"PLL Ki","",100,30000]],
-      [],[]
+      [[0x15,"目标转速","RPM",-1500,1500],[0x46,"速度 Kp","A/rpm",0,1],[0x47,"速度 Ki","A/(rpm·s)",0,5],[0x44,"电流带宽","Hz",20,2000]],
+      [[0x59,"位置 Kp","rpm/rad",10,5000],[0x5A,"限速","RPM",5,2000],[0x44,"电流带宽","Hz",20,2000]],
+      [[0x64,"无感目标","RPM",-1499,1499],[0x6A,"PLL Kp","",1,500],[0x6B,"PLL Ki","",100,30000],[0x44,"电流带宽","Hz",20,2000]],
+      [[0x44,"电流带宽","Hz",20,2000]],
+      [[0x44,"电流带宽","Hz",20,2000]],
+      [[0x44,"电流带宽","Hz",20,2000]]
     ];
     const currentGroup = ()=>window.Foc4310.GROUPS.find(g=>g.key===getProfile().operating_mode);
     function openDiagnostics() {
@@ -180,7 +182,7 @@
       if (!group) return;
       body.classList.add("wb-board");
       if(group.local){body.textContent="本地组没有固件调参预设";return;}
-      const list=tuning[group.id];
+      const list=tuning[group.id]||[];
       const hint = list.length ? "读取硬件后，板端组号与控制模式均匹配时可发送" : "标定组只读监视 · 启动与保存请使用控制页";
       body.innerHTML='<div class="wb-hw-line"><b>'+esc(group.name)+'</b><span>'+hint+'</span></div>';
       for (const [cmd,name,unit,min,max] of list) {
@@ -1122,6 +1124,15 @@
         await switchVofaGroup(Number(select.value),true);
         select.value=currentGroup()?.id??"";
       };
+      const wbBwInp=document.getElementById("wbCurBwInp");
+      const wbBwBtn=document.getElementById("wbCurBwSend");
+      const sendWbBw=()=>{
+        const v=parseFloat(wbBwInp?.value);
+        if(!Number.isFinite(v))return showToast("请输入有效的电流带宽 (20~2000 Hz)");
+        commands.dispatch(0x44,v,cmdApi);
+      };
+      if(wbBwBtn)wbBwBtn.onclick=sendWbBw;
+      if(wbBwInp)wbBwInp.onkeydown=e=>{if(e.key==="Enter"){e.preventDefault();sendWbBw();}};
       document.getElementById("wbCmdLibrary").onclick=()=>editCommand(null,0x57);
       document.getElementById("wbCustom").onclick=()=>editCommand(null);
       document.getElementById("wbHardware").onclick=openDiagnostics;

@@ -2,8 +2,8 @@
 (function(root){
   "use strict";
   const lib="flux3.signal-groups.v1", layout="flux3.layout.";
-  const group=/^(?:grp_[0-7]|custom_(?:[89]|[1-9]\d+))$/;
-  const view=/^flux3\.(?:activePage|muted|chart)\.(?:grp_[0-7]|custom_\d+)(?:\.(?:scope|workbench)\.[\w.-]+)?$/;
+  const group=/^(?:grp_[0-8]|custom_(?:9|[1-9]\d+))$/;
+  const view=/^flux3\.(?:activePage|muted|chart)\.(?:grp_[0-8]|custom_\d+)(?:\.(?:scope|workbench)\.[\w.-]+)?$/;
   const fields=["channels","math_channels","plots","workbench_pages"];
   const conn=["protocol","interface_type","baudrate","data_bits","stop_bits","parity","flow_control","raw_hex_display"];
   const obj=x=>x!==null&&typeof x==="object"&&!Array.isArray(x);
@@ -21,17 +21,50 @@
       inspect(v,depth+1);
     }
   }
+  // v1 files before 3.1 assigned custom_8 to the first local group.
+  // Renumber all local groups together, never channel indexes or command payloads.
+  function upgrade(doc){
+    if(!obj(doc?.groups)||!obj(doc.layouts)||!obj(doc.views)||!obj(doc.profile))return doc;
+    const items=doc.groups.items||{};
+    const refs=[doc.profile.operating_mode,...Object.keys(doc.layouts),
+      ...Object.keys(doc.views).map(key=>key.split(".")[2])];
+    const legacy=refs.includes("custom_8")||
+      (Array.isArray(items[8]?.channels)&&items[8].channels.length<12);
+    if(!legacy)return doc;
+    inspect(doc);
+    requireOk(!refs.includes("grp_8")&&doc.groups.builtinCount!==9,"组 8 同时指向辨识和旧自定义组，请核对工程");
+    const out=structuredClone(doc);
+    const move=k=>typeof k==="string"?k.replace(/^custom_(\d+)$/,(_,id)=>{
+      const n=Number(id);
+      requireOk(String(n)===id&&n>=8&&n<1023,"自定义组编号无法迁移");
+      return "custom_"+(n+1);
+    }):k;
+    out.groups.items=Object.fromEntries(Object.entries(items).map(([id,g])=>{
+      requireOk(String(Number(id))===id&&Number.isInteger(+id)&&+id>=0&&+id<1023,"自定义组编号无法迁移");
+      return [+id>=8?+id+1:id,g];
+    }));
+    out.groups.builtinCount=9;
+    out.profile.operating_mode=move(out.profile.operating_mode);
+    out.layouts=Object.fromEntries(Object.entries(doc.layouts).map(([k,v])=>[move(k),v]));
+    out.views=Object.fromEntries(Object.entries(doc.views).map(([key,v])=>{
+      const parts=key.split(".");
+      if(parts.length>=3)parts[2]=move(parts[2]);
+      return [parts.join("."),v];
+    }));
+    return out;
+  }
   function validate(doc){
+    doc=upgrade(doc);
     requireOk(doc?.format==="KoitoyuuScope"&&doc.version===1,"仅支持 Koitoyuu Scope 工程版本 1");
     requireOk(obj(doc.profile)&&obj(doc.layouts)&&obj(doc.views)&&obj(doc.groups),"缺少配置或分组信息");
     inspect(doc);
     const items=doc.groups.items||{};
     requireOk(obj(items),"组列表无效");
-    let size=8;
+    let size=9;
     for(const [key,g] of Object.entries(items)){
       const i=Number(key);
-      requireOk(Number.isInteger(i)&&String(i)===key&&i>=0&&i<=1023&&(i<8||i===size++),"组编号不连续");
-      requireOk(typeof g?.name==="string"&&g.name.trim()&&Array.isArray(g.channels)&&g.channels.length>=(i<8?12:1)&&
+      requireOk(Number.isInteger(i)&&String(i)===key&&i>=0&&i<=1023&&(i<9||i===size++),"组编号不连续");
+      requireOk(typeof g?.name==="string"&&g.name.trim()&&Array.isArray(g.channels)&&g.channels.length>=(i<9?12:1)&&
         g.channels.length<=64&&g.channels.every(v=>Array.isArray(v)&&v.length===2&&v.every(s=>typeof s==="string")),"组名或通道表无效");
     }
     const known=k=>group.test(k)&&Number(k.split("_")[1])<size;
@@ -91,7 +124,7 @@
     const doc={format:"KoitoyuuScope",version:1,savedAt:new Date().toISOString(),profile:p,
       groups:JSON.parse(store.getItem(lib)||"{}"),layouts:{},views:{}};
     for(const key of Object.keys(store)){
-      if(key.startsWith(layout)&&group.test(key.slice(layout.length))){
+      if(key.startsWith(layout)&&(group.test(key.slice(layout.length))||key===layout+"custom_8")){
         const name=key.slice(layout.length);
         if(name!==p.operating_mode)doc.layouts[name]=JSON.parse(store.getItem(key));
       }else if(view.test(key)){
@@ -99,7 +132,8 @@
         doc.views[key]=key.startsWith("flux3.activePage.")?v:JSON.parse(v);
       }
     }
-    validate(doc);return doc;
+    const result=upgrade(doc);
+    validate(result);return result;
   }
   function entries(doc){
     const rows=[[lib,JSON.stringify(doc.groups)]];
@@ -107,14 +141,31 @@
     for(const [key,v] of Object.entries(doc.views))rows.push([key,typeof v==="string"?v:JSON.stringify(v)]);
     return rows;
   }
-  const owned=key=>key===lib||view.test(key)||key.startsWith(layout)&&group.test(key.slice(layout.length));
+  const owned=key=>key===lib||key===layout+"custom_8"||view.test(key)||key.startsWith(layout)&&group.test(key.slice(layout.length));
   function replaceStore(store,rows){
     for(const key of Object.keys(store)){
       if(owned(key))store.removeItem(key);
     }
     for(const [k,v] of rows)store.setItem(k,v);
   }
+  async function migrateLocal(profile,store,save){
+    const config=JSON.parse(store.getItem(lib)||"{}");
+    if(config.builtinCount===9)return false;
+    if(profile.operating_mode!=="custom_8"&&!Object.keys(store).some(k=>owned(k)&&k.split(".")[2]==="custom_8")&&
+       !(config.items?.[8]?.channels?.length<12))return false;
+    const current=collect(profile,store);
+    const prev=Object.keys(store).filter(owned).map(k=>[k,store.getItem(k)]);
+    const updated={...profile,operating_mode:current.profile.operating_mode};
+    try{
+      replaceStore(store,entries(current));
+      if(updated.operating_mode!==profile.operating_mode)await save(updated);
+    }catch(error){
+      replaceStore(store,prev);throw error;
+    }
+    return true;
+  }
   async function apply(doc,current,store,api){
+    doc=upgrade(doc);
     validate(doc);
     const old=collect(current,store);
     const original=Object.keys(store).filter(owned).map(k=>[k,store.getItem(k)]);
@@ -176,12 +227,14 @@
     async function preview(restore){
       reset();await offline();
       const path=restore?null:await pick("open");if(!restore&&!path)return;
-      const data=await file(restore?"restore":"read",{path});
+      const input=await file(restore?"restore":"read",{path});
+      const data=upgrade(input);
       const info=validate(data);
       await file("validate",{data});
       q("section strong").textContent=restore?"恢复导入前的配置":path.split(/[\\/]/).pop();
       const p=data.profile;
       q("section p").textContent=info.size+" 组，已保存 "+info.pages+" 个工作页、"+info.tiles+" 个控件。当前组 "+p.operating_mode+"，"+p.channels.length+" 路。已保存 "+info.commands+" 个发送项，其中 "+info.auto+" 个设置了自动发送。";
+      if(input!==data)report.textContent="旧工程的自定义组已顺延一位，组 8 留给参数辨识。原文件不变。";
       box.hidden=false;staged=data;
     }
     handle("[data-import]",()=>preview(false));
@@ -200,7 +253,7 @@
       sessionStorage.removeItem("ks.imported");showToast("工程已载入，请核对通道和控件后手动连接");
     }
   }
-  const api={mount,validate,collect,apply,entries};
+  const api={mount,validate,collect,apply,entries,upgrade,migrateLocal};
   if(typeof module!=="undefined")module.exports=api;
   else root.KScopeProject=api;
 })(typeof window==="undefined"?globalThis:window);

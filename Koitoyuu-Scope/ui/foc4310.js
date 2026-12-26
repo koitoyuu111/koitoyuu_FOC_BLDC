@@ -1,4 +1,4 @@
-/* FluxScope — koitoyuu 24V 4310 FOC Firmware Control & 8-Group VOFA Preset Module
+/* FluxScope — koitoyuu 24V 4310 FOC Firmware Control & 9-Group VOFA Preset Module
  *
  * 对应固件：koitoyuu_FOC_4310 (STM32G431CBU6 + STSPIN32G4 + MT6835 + INA240A1)
  * 上行协议：VOFA+ JustFloat, 12 float 通道 + {00 00 80 7F}, 5kHz (VOFA_DIV=4)
@@ -55,7 +55,23 @@
     "9": { label: "ABORT 中止", color: "#F59E0B" }
   };
 
-  // 8 个 VOFA 显示组（与 Moto.c 中 Moto_VOFA_Update() 的 switch(vofa_grp) 完全一致）
+  const ENUM_IDN_STATE = {
+    "0": { label: "RES 电阻辨识", color: "#38BDF8" },
+    "1": { label: "IND 电感辨识", color: "#F59E0B" },
+    "2": { label: "ENC 编码器对齐", color: "#A855F7" },
+    "3": { label: "DONE 辨识完成", color: "#10B981" },
+    "4": { label: "FAIL 辨识失败", color: "#EF4444" }
+  };
+
+  const ENUM_IDN_RES = {
+    "0": { label: "未辨识", color: "#71717A" },
+    "10": { label: "参数辨识中", color: "#38BDF8" },
+    "11": { label: "辨识成功", color: "#10B981" },
+    "12": { label: "辨识中止", color: "#F59E0B" },
+    "13": { label: "辨识失败", color: "#EF4444" }
+  };
+
+  // 9 个 VOFA 显示组（与 Moto.c 中 Moto_VOFA_BuildFrame() 的 switch(vofa_grp) 完全一致）
   const VOFA_GROUPS = [
     {
       id: 0,
@@ -316,6 +332,34 @@
       stateCh: 0,
       stateEnum: ENUM_COG_STATE,
       umagCh: null
+    },
+    {
+      id: 8,
+      key: "grp_8",
+      name: "组8: 参数辨识",
+      shortName: "参数辨识",
+      plots: [
+        { id: "plot_1", title: "d/q 轴电流与稳态基准 (A)", y_label: "A", height_weight: 1.05 },
+        { id: "plot_2", title: "激励电压与辨识结果 (V / Ω / mH)", y_label: "V / Ω / mH", height_weight: 0.95 }
+      ],
+      channels: [
+        ["辨识阶段", "idn_st", "", false, "none", true, 0, "enum", ENUM_IDN_STATE],
+        ["辨识结果码", "calib_res", "", false, "none", true, 0, "enum", ENUM_IDN_RES],
+        ["d轴电流Id", "Id", "A", true, "plot_1", true, 3],
+        ["q轴电流Iq", "Iq", "A", true, "plot_1", true, 3],
+        ["d轴激励Ud", "Ud", "V", true, "plot_2", true, 3],
+        ["q轴激励Uq", "Uq", "V", true, "plot_2", false, 3],
+        ["相电阻Rs", "Rs", "Ω", true, "plot_2", true, 3],
+        ["相电感Ls", "Ls_mH", "mH", true, "plot_2", true, 3],
+        ["工作点电压V1", "idn_v1", "V", false, "none", false, 3],
+        ["工作点电压V2", "idn_v2", "V", false, "none", false, 3],
+        ["稳态基准i_ref", "idn_iref", "A", true, "plot_1", true, 3],
+        ["电感采样计数", "idn_lscnt", "cnt", false, "none", true, 0]
+      ],
+      math: [],
+      stateCh: 0,
+      stateEnum: ENUM_IDN_STATE,
+      umagCh: null
     }
   ];
 
@@ -339,22 +383,22 @@
     { id: 0x20, symbol: "CMD_ID_TGT", name: "Id 目标电流 A (±1.5)", defVal: 0 },
     { id: 0x21, symbol: "CMD_IQ_TGT", name: "Iq 目标电流 A (±1.5)", defVal: 0.2 },
     { id: 0x30, symbol: "CMD_ENC_EN", name: "编码器使能 (0/1)", defVal: 1 },
-    { id: 0x31, symbol: "CMD_VOFA_GRP", name: "VOFA 显示组 (0~7)", defVal: 3 },
+    { id: 0x31, symbol: "CMD_VOFA_GRP", name: "VOFA 显示组 (0~8)", defVal: 3 },
     { id: 0x32, symbol: "CMD_SPD_EN", name: "速度外环开关 (0/1)", defVal: 1 },
-    { id: 0x33, symbol: "CMD_ENC_WIN", name: "转速低通截止 fc Hz", defVal: 500 },
+    { id: 0x33, symbol: "CMD_ENC_WIN", name: "转速低通截止 fc Hz", defVal: 280 },
     { id: 0x34, symbol: "CMD_ANG_KP", name: "角度环 Kp (rpm/rad)", defVal: 100 },
     { id: 0x35, symbol: "CMD_ANG_TH", name: "角度环启用阈值 rpm", defVal: 5 },
     { id: 0x36, symbol: "CMD_ANG_LIM", name: "角度环限幅 rpm", defVal: 20 },
     { id: 0x37, symbol: "CMD_COG_EN", name: "齿槽前馈开关 (0/1)", defVal: 1 },
     { id: 0x38, symbol: "CMD_COG_CAL", name: "一键测齿槽表", defVal: 1 },
     { id: 0x39, symbol: "CMD_COG_ERASE", name: "擦除齿槽表", defVal: 1 },
-    { id: 0x40, symbol: "CMD_CUR_KP", name: "电流环 Kp (V/A)", defVal: 3.34 },
-    { id: 0x41, symbol: "CMD_CUR_KI", name: "电流环 Ki (V/A)", defVal: 0.168 },
+    { id: 0x40, symbol: "CMD_CUR_KP", name: "电流环 Kp (V/A)", defVal: 10.45522 },
+    { id: 0x41, symbol: "CMD_CUR_KI", name: "电流环 Ki (V/A)", defVal: 1.3144424 },
     { id: 0x42, symbol: "CMD_CUR_ANG", name: "角度源 (0=开环 1=编码器)", defVal: 1 },
     { id: 0x43, symbol: "CMD_CUR_RESET", name: "清电流环积分", defVal: 0 },
-    { id: 0x44, symbol: "CMD_CUR_BW", name: "电流环带宽 fc Hz", defVal: 100 },
-    { id: 0x46, symbol: "CMD_SPD_KP", name: "速度环 Kp (A/rpm)", defVal: 0.002 },
-    { id: 0x47, symbol: "CMD_SPD_KI", name: "速度环 Ki (A/(rpm·s))", defVal: 0.01 },
+    { id: 0x44, symbol: "CMD_CUR_BW", name: "电流环带宽 fc Hz", defVal: 800 },
+    { id: 0x46, symbol: "CMD_SPD_KP", name: "速度环 Kp (A/rpm)", defVal: 0.003 },
+    { id: 0x47, symbol: "CMD_SPD_KI", name: "速度环 Ki (A/(rpm·s))", defVal: 0.16 },
     { id: 0x50, symbol: "CMD_CALIB_SAVE", name: "校准参数存 Flash", defVal: 1 },
     { id: 0x51, symbol: "CMD_CALIB_ERASE", name: "擦除 Flash 校准", defVal: 1 },
     { id: 0x54, symbol: "CMD_CALIB_AUTO", name: "一键全自动零点标定", defVal: 1 },
@@ -826,7 +870,7 @@
     // Keep the current mapping until the backend commits the recording boundary.
     let switching = false;
     function canFollow(){
-      return window.SignalGroups?.auto() && /^grp_[0-7]$/.test(getProfile()?.operating_mode);
+      return window.SignalGroups?.auto() && /^grp_[0-8]$/.test(getProfile()?.operating_mode);
     }
     async function switchVofaGroup(grpIdx, sendToMcu, confirmedEpoch=null) {
       const previous = getProfile();

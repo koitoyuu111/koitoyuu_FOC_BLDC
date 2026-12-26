@@ -1,12 +1,274 @@
 #include "fun.h"
 
 #include "main.h"
-#include "Moto.h"               /* Moto_BoardGpio_Init / Moto_Init / Moto_Driver_Enable */
+#include "Moto.h"               /* Moto_BoardGpio_Init / Moto_Init / Moto_ControlledReinit */
 #include "Moto_Identify.h"      /* Moto_Identify_TakeSaveFlag */
-#include "Stspin32G4.h"         /* Stspin_Init */
-#include "vofa.h"               /* VOFA_Init / VOFA_Poll */
+#include "Stspin32G4.h"         /* Stspin_Init / Stspin_Diag */
+#include "vofa.h"               /* VOFA_Init / VOFA_Poll / VOFA_DiagReq / VOFA_ReinitReq */
 #include "Calib.h"              /* Calib_AutoPoll / Calib_Save / Cog_* */
 #include "ota.h"                /* Ota_Poll */
+
+
+/* ============================================================================
+ *  MCU 复位原因记录（RCC->CSR + Bootloader TAMP->BKP 交接）
+ * ==========================================================================*/
+#define APP_BOOT_RESET_MAGIC        (0x43105253u)
+#define APP_RCC_CSR_FLAGS_MASK      (0xFE000000u)
+
+uint32_t g_reset_csr_raw   = 0u;
+uint8_t  g_reset_flags     = 0u;
+uint8_t  g_reset_cause     = (uint8_t)RESET_CAUSE_UNKNOWN;
+uint8_t  g_reset_from_boot = 0u;
+
+uint8_t App_ResetCause_Decode(uint32_t csr_raw)
+{
+    uint32_t f = csr_raw & APP_RCC_CSR_FLAGS_MASK;
+
+    if ((f & RCC_CSR_BORRSTF)  != 0u) { return (uint8_t)RESET_CAUSE_BOR;  }
+    if ((f & RCC_CSR_LPWRRSTF) != 0u) { return (uint8_t)RESET_CAUSE_LPWR; }
+    if ((f & RCC_CSR_IWDGRSTF) != 0u) { return (uint8_t)RESET_CAUSE_IWDG; }
+    if ((f & RCC_CSR_WWDGRSTF) != 0u) { return (uint8_t)RESET_CAUSE_WWDG; }
+    if ((f & RCC_CSR_SFTRSTF)  != 0u) { return (uint8_t)RESET_CAUSE_SOFT; }
+    if ((f & RCC_CSR_OBLRSTF)  != 0u) { return (uint8_t)RESET_CAUSE_OBL;  }
+    if ((f & RCC_CSR_PINRSTF)  != 0u) { return (uint8_t)RESET_CAUSE_PIN;  }
+    return (uint8_t)RESET_CAUSE_UNKNOWN;
+}
+
+void App_ResetCause_Capture(void)
+{
+    uint32_t csr = RCC->CSR & APP_RCC_CSR_FLAGS_MASK;
+
+    __HAL_RCC_PWR_CLK_ENABLE();
+    __HAL_RCC_RTCAPB_CLK_ENABLE();
+    HAL_PWR_EnableBkUpAccess();
+
+    if (csr != 0u)
+    {
+        g_reset_from_boot = 0u;
+    }
+    else if (TAMP->BKP0R == APP_BOOT_RESET_MAGIC)
+    {
+        csr = TAMP->BKP1R & APP_RCC_CSR_FLAGS_MASK;
+        g_reset_from_boot = 1u;
+    }
+    else
+    {
+        g_reset_from_boot = 0u;
+    }
+
+    /* 消费后立即清掉交接魔数与硬件复位标志，防止下次异常复位读到陈旧记录 */
+    TAMP->BKP0R = 0u;
+    SET_BIT(RCC->CSR, RCC_CSR_RMVF);
+
+    g_reset_csr_raw = csr;
+    g_reset_flags   = (uint8_t)((csr >> 25u) & 0x7Fu);
+    g_reset_cause   = App_ResetCause_Decode(csr);
+}
+
+
+/* ============================================================================
+ *  独立通信心跳与详细启动诊断行（不依赖 ADC 中断，兼容现有 FluxScope 解析器）
+ * ==========================================================================*/
+#define APP_HB_FRAME_PERIOD_MS      (100u)      /* ADC 未启动时的 10 Hz 独立保活帧 */
+#define APP_HB_DIAG_PERIOD_MS       (2000u)     /* ADC 未启动时的 0.5 Hz 诊断详情行 */
+#define APP_BOOT_DIAG_DELAY_MS      (500u)      /* 正常启动后延迟发送一次开机诊断行 */
+
+#if COMM_EN_USB
+static uint16_t App_PutStr(uint8_t *dst, uint16_t pos, uint16_t cap, const char *s)
+{
+    while ((*s != '\0') && (pos < cap))
+    {
+        dst[pos++] = (uint8_t)(*s++);
+    }
+    return pos;
+}
+
+static uint16_t App_PutU32(uint8_t *dst, uint16_t pos, uint16_t cap, uint32_t v)
+{
+    uint32_t div = 1000000000u;
+
+    while ((div > 1u) && (div > v))
+    {
+        div /= 10u;
+    }
+    for (; (div != 0u) && (pos < cap); div /= 10u)
+    {
+        dst[pos++] = (uint8_t)('0' + (v / div));
+        v %= div;
+    }
+    return pos;
+}
+
+static uint16_t App_PutHex(uint8_t *dst, uint16_t pos, uint16_t cap, uint32_t v, uint8_t digits)
+{
+    static const char hex[] = "0123456789ABCDEF";
+    uint8_t i;
+
+    for (i = digits; (i > 0u) && (pos < cap); --i)
+    {
+        dst[pos++] = (uint8_t)hex[(v >> ((uint32_t)(i - 1u) * 4u)) & 0x0Fu];
+    }
+    return pos;
+}
+
+static const char *App_ResetCauseName(uint8_t cause)
+{
+    switch (cause)
+    {
+        case RESET_CAUSE_BOR:  return "BOR";
+        case RESET_CAUSE_PIN:  return "PIN";
+        case RESET_CAUSE_SOFT: return "SFT";
+        case RESET_CAUSE_IWDG: return "IWDG";
+        case RESET_CAUSE_WWDG: return "WWDG";
+        case RESET_CAUSE_LPWR: return "LPWR";
+        case RESET_CAUSE_OBL:  return "OBL";
+        default:               return "UNK";
+    }
+}
+
+/* 仅通信保活。没有 ADC 样本时不能发 JustFloat，否则会被记入实验曲线。 */
+static void App_SendHeartbeat(void)
+{
+    static const uint8_t line[] = "[4310-HB] sampling=0\n";
+    (void)CommUsb_Tx(line, (uint16_t)(sizeof(line) - 1u));
+}
+
+static void App_SendDiagLine(void)
+{
+    uint8_t  line[240];
+    uint16_t n = 0u;
+    const uint16_t cap = (uint16_t)(sizeof(line) - 1u);
+
+    n = App_PutStr(line, n, cap, "[4310-DIAG] rst=");
+    n = App_PutStr(line, n, cap, App_ResetCauseName(g_reset_cause));
+    n = App_PutStr(line, n, cap, "(");
+    n = App_PutU32(line, n, cap, g_reset_cause);
+    n = App_PutStr(line, n, cap, ",0x");
+    n = App_PutHex(line, n, cap, g_reset_flags, 2u);
+    n = App_PutStr(line, n, cap, g_reset_from_boot ? ",B) init=" : ",D) init=");
+    n = App_PutU32(line, n, cap, g_init_step);
+    n = App_PutStr(line, n, cap, " drv=");
+    n = App_PutU32(line, n, cap, Stspin_ErrorStep);
+    n = App_PutStr(line, n, cap, " sub=");
+    n = App_PutU32(line, n, cap, Stspin_Diag.detail_err);
+    n = App_PutStr(line, n, cap, " hal=");
+    n = App_PutU32(line, n, cap, Stspin_Diag.last_hal_status);
+    n = App_PutStr(line, n, cap, " i2c=0x");
+    n = App_PutHex(line, n, cap, Stspin_Diag.last_i2c_error, 4u);
+    n = App_PutStr(line, n, cap, " reg=0x");
+    n = App_PutHex(line, n, cap, Stspin_Diag.last_reg, 2u);
+    n = App_PutStr(line, n, cap, " wr=0x");
+    n = App_PutHex(line, n, cap, Stspin_Diag.last_write_val, 2u);
+    n = App_PutStr(line, n, cap, " rd=0x");
+    n = App_PutHex(line, n, cap, Stspin_Diag.last_read_val, 2u);
+    n = App_PutStr(line, n, cap, " st0=0x");
+    n = App_PutHex(line, n, cap, Stspin_PowerUpStatus, 2u);
+    n = App_PutStr(line, n, cap, " ulk=0x");
+    n = App_PutHex(line, n, cap, Stspin_Diag.unlock_status, 2u);
+    n = App_PutStr(line, n, cap, " pm=0x");
+    n = App_PutHex(line, n, cap, Stspin_Powmng, 2u);
+    n = App_PutStr(line, n, cap, " st1=0x");
+    n = App_PutHex(line, n, cap, Stspin_AfterStatus, 2u);
+    n = App_PutStr(line, n, cap, " rty=");
+    n = App_PutU32(line, n, cap, Stspin_Diag.i2c_retries);
+    n = App_PutStr(line, n, cap, "/");
+    n = App_PutU32(line, n, cap, Stspin_Diag.step_retries);
+    n = App_PutStr(line, n, cap, " cnt=");
+    n = App_PutU32(line, n, cap, Stspin_Diag.init_count);
+    n = App_PutStr(line, n, cap, " ms=");
+    n = App_PutU32(line, n, cap, Stspin_Diag.elapsed_ms);
+    line[n++] = (uint8_t)'\n';
+
+    (void)CommUsb_Tx(line, n);
+
+}
+#endif
+
+static void App_HeartbeatAndRecoveryPoll(void)
+{
+    uint32_t now = HAL_GetTick();
+
+    /* ---- 1. 用户显式触发的受控重初始化（0x75, val=1.0） ---- */
+    if (VOFA_ReinitReq != 0u)
+    {
+        uint8_t ok;
+        VOFA_ReinitReq = 0u;
+        ok = Moto_ControlledReinit();
+        VOFA_CalibResult = (ok != 0u) ? 1u : 2u;
+#if COMM_EN_USB
+        if ((CommUsb_Ready() != 0u) && (VOFA_GetLink() != VOFA_LINK_UART))
+        {
+            App_SendDiagLine();
+        }
+#endif
+    }
+
+#if COMM_EN_USB
+    {
+        static uint8_t  s_usb_connected  = 0u;
+        static uint8_t  s_boot_diag_sent = 0u;
+        static uint32_t s_conn_tick      = 0u;
+        static uint32_t s_hb_frame_tick  = 0u;
+        static uint32_t s_hb_diag_tick   = 0u;
+
+        uint8_t usb_up = (uint8_t)((CommUsb_Ready() != 0u) && (VOFA_GetLink() != VOFA_LINK_UART));
+
+        if (usb_up == 0u)
+        {
+            s_usb_connected  = 0u;
+            s_boot_diag_sent = 0u;
+            return;
+        }
+
+        if (s_usb_connected == 0u)
+        {
+            s_usb_connected  = 1u;
+            s_boot_diag_sent = 0u;
+            s_conn_tick      = now;
+            s_hb_frame_tick  = now;
+            s_hb_diag_tick   = now;
+        }
+
+        /* ---- 2. 用户主动查询详细诊断（0x62） ---- */
+        if (VOFA_DiagReq != 0u)
+        {
+            VOFA_DiagReq = 0u;
+            App_SendDiagLine();
+        }
+
+        /* ---- 3. 独立通信心跳 ---- */
+        if (Moto_SamplingReady() == 0u)
+        {
+            if ((now - s_hb_frame_tick) >= APP_HB_FRAME_PERIOD_MS)
+            {
+                s_hb_frame_tick = now;
+                if ((s_boot_diag_sent == 0u) || ((now - s_hb_diag_tick) >= APP_HB_DIAG_PERIOD_MS))
+                {
+                    s_boot_diag_sent = 1u;
+                    s_hb_diag_tick   = now;
+                    App_SendDiagLine();
+                }
+                else
+                {
+                    App_SendHeartbeat();
+                }
+            }
+        }
+        else if (s_boot_diag_sent == 0u)
+        {
+            /* 正常启动后：待 USB 正常波形流稳定 500 ms，上报一次开机与复位原因摘要（不刷屏） */
+            if ((now - s_conn_tick) >= APP_BOOT_DIAG_DELAY_MS)
+            {
+                s_boot_diag_sent = 1u;
+                App_SendDiagLine();
+            }
+        }
+    }
+#else
+    (void)now;
+    VOFA_DiagReq = 0u;
+#endif
+}
 
 
 /* ============================================================================
@@ -14,7 +276,7 @@
  *
  *  分工：控制全在 ADC 中断里（Moto.c），本文件只负责两件事 ——
  *    ① 按依赖顺序把各模块点起来
- *    ② 在主循环推进"不能进中断"的活（通信、标定、Flash 保存）
+ *    ② 在主循环推进"不能进中断"的活（通信、独立心跳、受控重初始化、标定、Flash 保存）
  *
  *  ⚠ CubeMX 的 NVIC 页不要勾 "ADC1 and ADC2 global interrupt"，
  *    否则 stm32g4xx_it.c 会生成同名 ADC1_2_IRQHandler → L6200E 重复定义。
@@ -27,10 +289,9 @@ void setup(void)
     /* ---- 2. 上位机通信：串口 / USB（端口开关见 comm_port.h）---- */
     VOFA_Init();
 
-    /* ---- 3. 驱动芯片 STSPIN32G4（I2C3）
-     *  读 STATUS → 解锁 → VCC 改 12V → 清锁存故障 → 上锁
-     *  必须在 Moto_Init 之前：上电锁存的故障不清，栅极驱动一直锁死，
-     *  而 MCU 侧 PWM 波形却完全正常。失败时 Moto_Init 保持停机，通信主循环继续。 */
+    /* ---- 3. 驱动芯片 STSPIN32G4（I2C3 状态机初始化）
+     *  读 STATUS → 默认保留 VCC 档位（可选 12V 配置） → 清锁存故障 → 上锁 → 终检就绪
+     *  必须在 Moto_Init 之前；失败时 Moto_Init 保持停机（MOE=0），主循环独立心跳持续上报。 */
     (void)Stspin_Init();
 
     /* ---- 4. 电机：清 CCR → ADC 自校准 → 开 PWM/CH4 → NVIC → 双 ADC 注入
@@ -43,9 +304,10 @@ void setup(void)
     /* ---- 6. 主循环 ---- */
     for (;;)
     {
-        VOFA_Poll();        /* 发波形 + 派发下行命令 */
-        Ota_Poll();         /* OTA 请求（有请求就复位进 bootloader，不返回） */
-        Calib_AutoPoll();   /* 一键自动标定状态机 */
+        VOFA_Poll();                    /* 发波形 + 派发下行命令 */
+        App_HeartbeatAndRecoveryPoll(); /* 独立通信心跳 + 0x62 诊断 + 0x75 受控重初始化 */
+        Ota_Poll();                     /* OTA 请求（有请求就复位进 bootloader，不返回） */
+        Calib_AutoPoll();               /* 一键自动标定状态机 */
 
         /* 齿槽标定按 1 ms 推进。算表阶段会多次遍历整张表，
          * 放中断里会把 ADC 和 USART1 一起拖死，所以必须留在主循环。 */

@@ -76,3 +76,21 @@ test("keyboard follows the hovered, last selected or expanded chart",()=>{
   two.hidden=true;
   assert.equal(group.activeChart(),one);
 });
+
+test("telemetry mask is reversible, isolated per group and independent of local checkboxes",()=>{
+  const {coordinator:g,profile,options}=fixture("workbench");
+  const a=g.mount({}, {id:"a",channels:["CH0","CH1"]},"workbench");
+  const b=g.mount({}, {id:"b",channels:["CH1"]},"workbench");
+  const active=c=>Array.from(c.traces.filter(t=>t.visible),t=>t.key);
+  g.mute(["CH0","CH1"],true);
+  assert.deepEqual(active(a),[]);
+  assert.deepEqual(active(b),[]);
+  assert.equal(a.traces[0].selected,true);
+  assert.equal(b.traces[0].selected,false);
+  assert.deepEqual(a.traces[0].y,[1,2]);
+  profile.operating_mode="grp_4";assert.equal(g.muted().CH1,undefined);
+  profile.operating_mode="grp_3";assert.equal(g.muted().CH1,true);
+  g.mute(["CH0","CH1"],false);
+  assert.deepEqual(active(a),["CH0","CH1"]);
+  assert.deepEqual(active(b),["CH1"]);
+});

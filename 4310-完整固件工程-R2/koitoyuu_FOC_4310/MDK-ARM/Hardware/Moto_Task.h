@@ -9,6 +9,7 @@
 void Moto_Handler(void);                /* 20 kHz 任务调度（ADC 中断里调） */
 
 void Moto_Current_Offset_Calib(void);   /* 电流零点校准 */
+void Moto_InvalidateCurrentOffset(void);
 void Moto_Calib_Restart(void);          /* 重新做一次零点校准（会把累加器清零） */
 
 void Moto_Open_Loop(void);              /* 开环运行（V/F） */

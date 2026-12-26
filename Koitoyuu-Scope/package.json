@@ -1,6 +1,6 @@
 {
   "name": "koitoyuu-scope",
-  "version": "3.0.0",
+  "version": "3.1.0",
   "private": true,
   "description": "A desktop telemetry workbench for serial, UDP, TCP and 4310 motor development",
   "author": "koitoyuu",

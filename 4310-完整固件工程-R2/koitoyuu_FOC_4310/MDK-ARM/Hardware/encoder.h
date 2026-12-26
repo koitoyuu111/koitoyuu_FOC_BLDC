@@ -33,7 +33,7 @@
 
 /* ---------------- 测速低通参数 ---------------- */
 #define SPD_LPF_EN          (1)         /* 二阶低通开关 */
-#define SPD_LPF_FC_DEF      (500.0f)    /* 默认截止 Hz */
+#define SPD_LPF_FC_DEF      (280.0f)    /* 默认截止 Hz（压 16x/24x 磁编微分噪声） */
 #define SPD_LPF_FC_MIN      (50.0f)
 #define SPD_LPF_FC_MAX      (2000.0f)
 #define SPD_LPF_ZETA        (0.707f)    /* 巴特沃斯 */

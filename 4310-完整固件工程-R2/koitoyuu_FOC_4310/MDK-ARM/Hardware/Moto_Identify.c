@@ -50,16 +50,24 @@ uint8_t Moto_Identify_TakeSaveFlag(void)
 #define IDN_CTRL      (1.5f)      /* d 轴路径系数（R+R∥R）*/
 #define IDN_TIMEOUT   (400000u)   /* 20 s */
 
-volatile float IDN_dbg_u  = 0.0f;
-volatile float IDN_dbg_i1 = 0.0f;
-volatile float IDN_dbg_i2 = 0.0f;
-volatile float IDN_dbg_st = 0.0f;
+volatile float IDN_dbg_u     = 0.0f;
+volatile float IDN_dbg_i1    = 0.0f;
+volatile float IDN_dbg_i2    = 0.0f;
+volatile float IDN_dbg_st    = 0.0f;
+volatile float IDN_dbg_iref  = 0.0f;
+volatile float IDN_dbg_lscnt = 0.0f;
 
 static void idn_fail(void)
 {
     ud = 0.0f; uq = 0.0f;
     VOFA_CalibResult = 13u;
     st = IDN_FAIL;
+    IDN_dbg_u     = 0.0f;
+    IDN_dbg_i1    = vset[0];
+    IDN_dbg_i2    = vset[1];
+    IDN_dbg_st    = (float)IDN_FAIL;
+    IDN_dbg_iref  = i_ref;
+    IDN_dbg_lscnt = (float)lscnt;
     /* 所有提前返回路径都要立即结束输出，避免下一次超时仍在提前返回。 */
     M0_Param.Id_tgt = M0_Param.Iq_tgt = 0.0f;
     M0_Param.spd_target_rpm = 0.0f;
@@ -77,6 +85,8 @@ void Moto_Identify_Start(void)
     csum = 0.0f; lssum = 0.0f; lscnt = 0u; rs = ls = 0.0f;
     i_ref = 0.0f; t95_ok = 0u;
     enc90 = 0u;
+    IDN_dbg_u = 0.0f; IDN_dbg_i1 = 0.0f; IDN_dbg_i2 = 0.0f;
+    IDN_dbg_st = (float)IDN_RES; IDN_dbg_iref = 0.0f; IDN_dbg_lscnt = 0.0f;
     M0_Param.Id_tgt = 0.0f;
     M0_Param.Iq_tgt = 0.0f;
     VOFA_CalibResult = 10u;
@@ -88,6 +98,7 @@ void Moto_Identify_Abort(void)
     if (M0_Param.Mode == Identify_Mode)
     {
         ud = 0.0f; uq = 0.0f;
+        IDN_dbg_u = 0.0f;
         Moto_Set_Mode(IDLE_Mode);
         (g_stop_reason = (g_stop_reason ? g_stop_reason : 5u), Moto_Set_State(moto_Stop));
         VOFA_CalibResult = 12u;
@@ -342,10 +353,12 @@ void Moto_Identify_Step(void)
     }
 
     /* 调试量 ---- */
-    IDN_dbg_u  = ud + uq;
-    IDN_dbg_i1 = vset[0];
-    IDN_dbg_i2 = vset[1];
-    IDN_dbg_st = (float)st;
+    IDN_dbg_u     = ud + uq;
+    IDN_dbg_i1    = vset[0];
+    IDN_dbg_i2    = vset[1];
+    IDN_dbg_st    = (float)st;
+    IDN_dbg_iref  = i_ref;
+    IDN_dbg_lscnt = (float)lscnt;
 
     if (M0_Param.State != moto_Start) { return; }
     /* 输出：wt=0 时 InvPark: Ualpha=Ud, Ubeta=Uq ---- */

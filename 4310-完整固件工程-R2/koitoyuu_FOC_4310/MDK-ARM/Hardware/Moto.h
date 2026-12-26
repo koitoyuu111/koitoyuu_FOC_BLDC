@@ -107,8 +107,8 @@ static inline float ADC_To_Ampere(float offset, uint32_t raw)
  *============================================================================*/
 
 #define M_4310_DC               (24.0f)         /* 母线电压 V（换电压必须同步改） */
-#define M_4310_Rs               (5.35f)         /* 相电阻 Ω */
-#define M_4310_Ls               (0.00532f)      /* 相电感 H = 5.32 mH */
+#define M_4310_Rs               (5.23f)         /* 相电阻 Ω（0x5D 实测均值 5.22~5.23 Ω） */
+#define M_4310_Ls               (0.00208f)      /* 相电感 H = 2.08 mH（0x5D 实测均值 2.06~2.10 mH） */
 #define M_4310_Pole             (14.0f)         /* 极对数（24N28P） */
 #define M_4310_Kt_pk            (0.217f)        /* 转矩常数 N·m/A（峰值口径） */
 #define M_4310_Ke_LLrms         (18.5f)         /* 线反电势 V/krpm */
@@ -144,7 +144,7 @@ static inline float ADC_To_Ampere(float offset, uint32_t raw)
 #define OL_Dir                  (+1.0f)                     /* 旋转方向 +1 正转 / −1 反转 */
 
 /* 电流环默认带宽 Hz（Kp/Ki 由它派生，0x44 可运行时改） */
-#define CUR_BW_DEF_HZ           (450.0f)
+#define CUR_BW_DEF_HZ           (800.0f)
 #define CUR_KP_DEF              (_2PI * CUR_BW_DEF_HZ * M_4310_Ls)                  /* V/A */
 #define CUR_KI_DEF              (_2PI * CUR_BW_DEF_HZ * M_4310_Rs / Cur_Loop_Fre)   /* V/A（= Ki×Ts 增量） */
 
@@ -165,7 +165,7 @@ static inline float ADC_To_Ampere(float offset, uint32_t raw)
 #define SL_LOST_N               (2000u)     /* 拍，连续 100 ms 才认失锁 */
 #define SL_DN_LPF_K             (0.002f)    /* 转速差的低通系数（τ ≈ 25 ms），先滤再判 */
 
-#define SL_SPD_GAIN_SCALE       (0.12f)     /* 无感速度环 Kp/Ki 同比缩放，压穿越到 PLL 带宽 1/3 */
+#define SL_SPD_GAIN_SCALE       (0.05f)     /* 无感速度环 Kp/Ki 同比缩放，压穿越到 PLL 带宽 1/3 */
 #define SL_SPD_IQ_MAX_A         (0.50f)     /* A，无感速度环输出限幅 */
 #define SL_IQ_HOLD_MAX_A        (0.03f)     /* A，切换瞬间灌进速度环积分器的初值上限 */
 #define SL_SPD_SLEW_RPM_S       (200.0f)    /* rpm/s，无感闭环目标转速斜坡 */
@@ -188,14 +188,15 @@ static inline float ADC_To_Ampere(float offset, uint32_t raw)
 #define CUR_AW_BACK             (0.1f)      /* 电压饱和时积分回灌比例 */
 #define CUR_I_SLEW_A_PER_TICK   (0.30f)     /* A/拍，拍间电流变化钳位（物理上限 0.13 A/拍） */
 
-#define SPD_KP_DEF              (0.001200f) /* 速度环 P：A/rpm（穿越 ≈54.7Hz / PM ≈58°） */
-#define SPD_KI_DEF              (0.0360f)   /* 速度环 I：A/(rpm·s)（零点 4.77Hz） */
+#define SPD_KP_DEF              (0.003000f) /* 速度环 P：A/rpm（实测 J≈1.8e-5 下穿越 ≈55 Hz） */
+#define SPD_KI_DEF              (0.1600f)   /* 速度环 I：A/(rpm·s)（零点 ≈8.5 Hz） */
+#define SPD_BETA_DEF            (0.85f)     /* 2-DOF PI 设定值比例权重（压阶跃超调至 <2%） */
 
 #define ANG_EN_DEF          (0u)        /* 角度环默认关闭（纯速度环低速） */
-#define SPD_LOW_RPM         (30.0f)     /* rpm，低速门限：以下放大 SPD_LOW_GAIN */
-#define SPD_LOW_GAIN        (4.0f)      /* 10~30rpm 段 Kp/Ki 放大倍数 */
-#define SPD_VLOW_RPM        (10.0f)     /* rpm，超低速门限 */
-#define SPD_VLOW_GAIN       (5.0f)      /* 10rpm 以下 Kp/Ki 放大倍数 */
+#define SPD_LOW_RPM         (30.0f)     /* 保留兼容字段（低速增益放大已取消） */
+#define SPD_LOW_GAIN        (1.0f)      /* 低速增益固定 1.0×（不再放大） */
+#define SPD_VLOW_RPM        (10.0f)     /* 保留兼容字段 */
+#define SPD_VLOW_GAIN       (1.0f)      /* 超低速增益固定 1.0×（不再放大） */
 #define SPD_FRIC_IQ         (0.0f)      /* A，库仑摩擦前馈电流（0 = 关） */
 #define SPD_FRIC_MIN        (1.0f)      /* rpm，|目标| 超过此值才加摩擦前馈 */
 
@@ -210,22 +211,24 @@ static inline float ADC_To_Ampere(float offset, uint32_t raw)
 #define POS_VMAX_DEF        (60.0f)     /* 位置环输出转速上限 rpm */
 #define POS_ACC_RPM_S       (900.0f)    /* 位置轨迹角加速度 rpm/s（梯形规划） */
 
-#define SPD_LOOP_DIV        (5u)        /* 速度外环分频：20kHz/5 = 4 kHz */
+#define SPD_LOOP_DIV        (2u)        /* 速度外环分频：20kHz/2 = 10 kHz */
 #define POS_LOOP_DIV        (20u)       /* 位置外环分频：20kHz/20 = 1 kHz */
 
 #define COG_ENABLE          (1)         /* 抗齿槽补偿总开关（标定 0x38 / 开关 0x37 / 擦除 0x39） */
+#define COG_FADE_RPM        (40.0f)     /* 齿槽前馈平滑淡出起始转速 rpm（40~50 rpm 线性退到 0） */
+#define COG_MAX_RPM         (50.0f)     /* 齿槽前馈关闭转速 rpm（≥50 rpm 归零） */
 
 #define CUR_LPF_EN          (0)         /* 电流反馈二阶低通开关（高带宽让路，关） */
 #define CUR_LPF_FC          (1500.0f)   /* 截止频率 Hz */
 #define CUR_LPF_ZETA        (0.707f)    /* 阻尼比（巴特沃斯） */
-#define SPD_IQ_MAX_A            (0.80f)     /* 速度环输出钳位 A */
+#define SPD_IQ_MAX_A            (1.20f)     /* 速度环输出钳位 A */
 
 #define CUR_REF_SLEW_A_PER_S    (5000.0f)   /* 电流目标爬升率 A/s（防指令阶跃冲击） */
 
 
 
 
-/* VOFA 显示组：按子系统分类，12 通道/组，0x31 发 0~7 切换 */
+/* VOFA 显示组：按子系统分类，12 通道/组，0x31 发 0~8 切换 */
 #define VOFA_GRP_VF             (0u)    /* V/F 开环：电频率/设定转速/实测/wt/三相电流/Id/Iq/Uq/|U|/阶段 */
 #define VOFA_GRP_IF             (1u)    /* I/F 开环：目标转速/实测/if_iq/Iq/Id/wt/编码器角/E_mag/n̂/|U|/升频 */
 #define VOFA_GRP_CUR            (2u)    /* 电流环整定：Id/Iq/Id_tgt/Iq_tgt/Ud/Uq/|U|/Kp/Ki/三相电流 */
@@ -234,6 +237,7 @@ static inline float ADC_To_Ampere(float offset, uint32_t raw)
 #define VOFA_GRP_SL             (5u)    /* IF→SMO 无感速度环：观测角/角差/n̂/实测/E_mag/pll_err/锁定质量/重捕获/对齐量/斜坡目标 */
 #define VOFA_GRP_CALIB          (6u)    /* 校准模式：theta_off/enc_dir/有效/结果/机械角/命令角/角差/Id/Iq/Kp/模式 */
 #define VOFA_GRP_COG            (7u)    /* 齿槽标定：状态/坏bin/实时电流/峰值/补偿/bin/已采/表项/角误差/转速/Iq/垫底 */
+#define VOFA_GRP_IDENTIFY       (8u)    /* 参数辨识：阶段/结果/Id/Iq/Ud/Uq/Rs/Ls(mH)/V1/V2/稳态基准/电感计数 */
 
 #define OL_ENC_EN               (1)     /* 上电默认读编码器；没接就置 0 */
 
@@ -312,6 +316,7 @@ struct Moto_Param
 
     __IO float   cur_kp;            /* 电流环 P V/A */
     __IO float   cur_ki;            /* 电流环 I 增量 V/A */
+    __IO float   cur_bw;            /* 电流环带宽 Hz（与 cur_kp/cur_ki 联动） */
     float        cur_i_d;           /* d 轴积分累加 V */
     float        cur_i_q;           /* q 轴积分累加 V */
     float        cur_umag;          /* 电压矢量模长 V（顶到 Vdc/√3 = 13.86 即限幅） */
@@ -320,6 +325,8 @@ struct Moto_Param
     __IO uint8_t  spd_en;           /* 速度环使能 */
     __IO float    spd_kp;           /* 速度环 P A/rpm */
     __IO float    spd_ki;           /* 速度环 I A/(rpm·s) */
+    __IO float    spd_beta;         /* 速度环 2-DOF 设定值比例权重 0~1 */
+    float         spd_ref_f;        /* 速度环设定值滤波内部状态 rpm */
     __IO float    spd_integ;        /* 速度环积分累加 A */
     __IO float    spd_target_rpm;   /* 速度目标 rpm（独立字段，不复用 Iq_tgt） */
     __IO float    spd_iq_max;       /* 速度环输出钳位 A */
@@ -406,7 +413,9 @@ void  Moto_BoardGpio_Init(void);
 void  Moto_Driver_Enable(void);
 void  Moto_DSP(struct Moto_Param* moto);
 void  Moto_upDate(struct Moto_Param* moto);
+void  Moto_VOFA_BuildFrame(float *ch);
 void  Moto_VOFA_Update(void);
+uint8_t Moto_ControlledReinit(void);     /* 仅主循环，停机确认后受控重新初始化，绝不自动启动电机 */
 
 void  Moto_FOC_Clark(struct Moto_Param* foc);
 void  Moto_FOC_Park(struct Moto_Param* foc);

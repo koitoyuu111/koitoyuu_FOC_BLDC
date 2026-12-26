@@ -3,7 +3,7 @@
 #include "Moto.h"               /* M0_Param / Moto_Set_State / Moto_Set_Mode */
 #include "Moto_Task.h"          /* Moto_Calib_Restart / Moto_OpenLoop_Reset */
 #include "Calib.h"              /* 校准存取 / 一键标定 */
-#include "SMO.h"                /* 0x62 SMO 电感在线设置 */
+#include "SMO.h"                /* SMO 电感在线设置 */
 #include "Stspin32G4.h"         /* 0x60 读 STATUS / 0x61 停机后显式清故障 */
 
 #include <math.h>               /* fabsf */
@@ -103,6 +103,12 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
     if (cmd_id == CMD_STATUS_QUERY || cmd_id == CMD_HW_QUERY)
     {
         Vofa_Status(v, (uint8_t)(cmd_id == CMD_HW_QUERY));
+        return;
+    }
+    if (cmd_id == CMD_DIAG_QUERY)
+    {
+        /* 纯只读详细诊断请求，即使急停或校准中也可查询 */
+        VOFA_DiagReq = 1u;
         return;
     }
     if (cmd_id == CMD_STOP || cmd_id == CMD_EMERGENCY)
@@ -329,12 +335,17 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
              * 优先用 0x44（给带宽），让内部一次算好两个系数。
              * 这里留着是为了"只想动一个"的场合（比如确认是不是 Kp 引起的振荡）。 */
             M0_Param.cur_kp = _myClamp(v, 0.0f, 200.0f);
+            if (M0_Param.Ls > 1.0e-5f)
+            {
+                M0_Param.cur_bw = _myClamp(M0_Param.cur_kp / (_2PI * M0_Param.Ls),
+                                           CUR_BW_MIN_HZ, CUR_BW_MAX_HZ);
+            }
             Moto_Current_ClearInteg();              /* 旧积分配新 Kp 会抖一下 */
             break;
 
         case CMD_CUR_KI:                            /* 0x41 电流环 Ki V/A（增量）*/
-            /* 存的是 Ki×Ts（默认 250 Hz 时 = 1571×5.35×50µs ≈ 0.42；
-             * 500 Hz 那组是 ≈ 0.84）。
+            /* 存的是 Ki×Ts（默认 800 Hz 时 = 2π×800×5.23×50µs ≈ 1.314；
+             * 500 Hz 时约 0.822）。
              * ⚠ 别按 16810 这种"每秒"的量纲发进来 —— 会被钳到 50。 */
             M0_Param.cur_ki = _myClamp(v, 0.0f, 50.0f);
             Moto_Current_ClearInteg();
@@ -372,9 +383,9 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             }
             break;
 
-        case CMD_VOFA_GRP:                          /* 0x31 切显示组：0~7 */
+        case CMD_VOFA_GRP:                          /* 0x31 切显示组：0~8 */
         {
-            uint8_t g = (uint8_t)(_myClamp(v, 0.0f, (float)VOFA_GRP_COG) + 0.5f);
+            uint8_t g = (uint8_t)(_myClamp(v, 0.0f, (float)VOFA_GRP_IDENTIFY) + 0.5f);
             M0_Param.vofa_grp = g;
             break;
         }
@@ -582,6 +593,20 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
                 Moto_ConfirmStopped() && !Vofa_ProtoStopPending())
             {
                 VOFA_CalibResult = (Stspin_ClearFault() == HAL_OK) ? 1u : 2u;
+            }
+            break;
+
+        case CMD_DRIVER_REINIT:
+            /* 受控重初始化：必须显式传 1.0，且处于停机、无急停锁存、无后台标定、无挂起停机指令 */
+            if (v == 1.0f && !s_estop && M0_Param.State == moto_Stop &&
+                !Cog_AutoBusy() && !Calib_AutoBusy() && !M0_Param.smo_cal_on &&
+                !Vofa_ProtoStopPending())
+            {
+                VOFA_ReinitReq = 1u;
+            }
+            else
+            {
+                VOFA_CalibResult = 5u;
             }
             break;
 

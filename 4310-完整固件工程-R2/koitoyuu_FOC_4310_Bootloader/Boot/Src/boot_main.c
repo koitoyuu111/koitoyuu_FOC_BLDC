@@ -52,8 +52,17 @@ static void BootJump_ToApp(void)
     }
 
     /* ④ 复位时钟树到 HSI —— App 的 SystemClock_Config 会重新配 PLL。
-     *   不复位的话，App 按"以为自己刚从复位起来"去配 PLL，
-     *   而 PLL 已经锁着，配置过程会卡在等待位。 */
+     *   HAL_RCC_DeInit() 会设置 RCC_CSR_RMVF 清除硬件复位标志；
+     *   跳转前先把 RCC->CSR 复位原因暂存到备份寄存器，供 App 诊断区分掉电/欠压/外部/软件复位。 */
+    {
+        uint32_t csr_flags = RCC->CSR & 0xFE000000u;
+        __HAL_RCC_PWR_CLK_ENABLE();
+        __HAL_RCC_RTCAPB_CLK_ENABLE();
+        HAL_PWR_EnableBkUpAccess();
+        TAMP->BKP0R = 0x43105253u;
+        TAMP->BKP1R = csr_flags;
+    }
+
     HAL_RCC_DeInit();
 
     /* ⑤ 反初始化 HAL（清 SysTick 中断、复位外设句柄状态） */

@@ -294,9 +294,9 @@ void Moto_SL_Speed_Loop(void)
             s_lost_cnt = 0u;
         }
 
-        /* --- 外环降频：和 Moto_Speed_Loop 一样 4 kHz ---
+        /* --- 外环降频：和 Moto_Speed_Loop 一样 10 kHz ---
          * ⚠ 必须分频！Moto_Speed_PI 的积分项用的是 Ts_spd = Ts×SPD_LOOP_DIV，
-         * 挂在 20 kHz 上直调 = 积分快 5 倍（踩过一次）。 */
+         * 挂在 20 kHz 上直调 = 积分快 2 倍（踩过一次）。 */
         if (++g_spd_div < SPD_LOOP_DIV)
         {
             Moto_Current_Loop();
@@ -312,7 +312,7 @@ void Moto_SL_Speed_Loop(void)
         g_sl_spd_ref = M0_Param.spd_target_rpm;
 #else
         {
-            const float Ts_spd = M0_Param.Ts * (float)SPD_LOOP_DIV;   /* 250 µs */
+            const float Ts_spd = M0_Param.Ts * (float)SPD_LOOP_DIV;   /* 100 µs */
             const float step   = SL_SPD_SLEW_RPM_S * Ts_spd;
 
             if (g_sl_spd_ref < M0_Param.spd_target_rpm)

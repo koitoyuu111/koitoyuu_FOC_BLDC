@@ -13,6 +13,8 @@ volatile uint8_t  VOFA_CogState    = 0u;
 volatile uint8_t  VOFA_CogBad      = 0u;
 volatile float    VOFA_CogRaw      = 0.0f;
 volatile float    VOFA_CogAmp      = 0.0f;
+volatile uint8_t  VOFA_DiagReq     = 0u;
+volatile uint8_t  VOFA_ReinitReq   = 0u;
 
 
 /* ============================================================================
@@ -68,6 +70,13 @@ static void VOFA_OnUartByte(uint8_t b)
 /* ============================================================================
  *  初始化
  * ==========================================================================*/
+/* 主循环在 ADC IRQ 关闭后调用，不干扰命令队列、急停锁存和已提交的传输。 */
+void VOFA_DiscardPendingSample(void)
+{
+    s_tx_ready = 0xFFu;
+    s_div_cnt = 0u;
+}
+
 void VOFA_Init(void)
 {
     /* 1. 各端口独立解析（关掉的端口由空桩吞掉，无副作用） */

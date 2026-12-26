@@ -542,10 +542,11 @@ printf("[MotorID] Rs=%.4f Ohm, Ls=%.6f H, Flux=%.5f Wb\\r\\n", rs, ls, flux);`,
     if(strip.dataset.revision!==key){
       strip.dataset.revision=key;
       strip.replaceChildren();
+      const builtinCount=groups.filter(x=>!x.local).length;
       for(const g of groups){
         const b=document.createElement("button");
         b.dataset.group=g.key;b.textContent=g.shortName;
-        b.dataset.index=g.local?"L"+(g.id-7):"0"+g.id;
+        b.dataset.index=g.local?"L"+(g.id-builtinCount+1):"0"+g.id;
         b.title=g.name+(g.local?" · 本地映射，不发指令":" · 在线切组 0x31");
         b.onclick=()=>foc4310Ctrl.switchVofaGroup(g.id,true);
         strip.append(b);
@@ -608,7 +609,8 @@ printf("[MotorID] Rs=%.4f Ohm, Ls=%.6f H, Flux=%.5f Wb\\r\\n", rs, ls, flux);`,
         return foc4310Ctrl.switchVofaGroup(id,false);
       }
       const p=state.profile;
-      p.profile_name=(id<8?"koitoyuu_4310_":"")+title;
+      const curGrp=window.Foc4310.GROUPS.find(v=>v.id===id);
+      p.profile_name=(curGrp&&!curGrp.local?"koitoyuu_4310_":"")+title;
       p.channels=channels;
       for(const page of p.workbench_pages||[]){
         if(page.name===previous+"调试")page.name=title+"调试";
@@ -1162,6 +1164,14 @@ printf("[MotorID] Rs=%.4f Ohm, Ls=%.6f H, Flux=%.5f Wb\\r\\n", rs, ls, flux);`,
   async function init() {
     const boot = await invoke("get_bootstrap");
     state.profile = boot.profile;
+    try {
+      if(await window.KScopeProject.migrateLocal(state.profile,localStorage,
+        data=>invoke("project_file",{action:"commit",data}))){
+        location.reload();return;
+      }
+    } catch(error) {
+      showToast("旧工作区迁移失败，未覆盖原设置："+String(error));
+    }
     window.KScopeProject.mount({invoke,profile:()=>state.profile,drainSettings,cancelReconnect,
       cancelDrag:()=>foc4310Ctrl.cancelDrag(),connecting:()=>connecting,showToast});
     populatePortSelect(boot.ports);
