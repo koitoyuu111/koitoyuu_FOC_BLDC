@@ -34,3 +34,7 @@ __pycache__/
 .DS_Store
 Thumbs.db
 *.log
+
+# Local firmware release artifacts
+/dist/4310/
+/4310-完整固件工程-R2/HEX-SHA256.txt
