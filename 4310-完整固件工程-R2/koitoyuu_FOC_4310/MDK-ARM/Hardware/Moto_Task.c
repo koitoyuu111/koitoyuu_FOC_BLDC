@@ -12,6 +12,7 @@
 #include "Moto_Task.h"
 #include "Moto_Identify.h"
 #include "vofa.h"
+#include "moto_mit.inc"
 
 
 /* 电机参数实例（Moto.h 里 extern 声明） */
@@ -106,6 +107,7 @@ void Moto_Handler(void)
                 case Current_Mode:  Moto_Current_Loop();   break;
                 case Speed_Mode:    Moto_Speed_Loop();     break;
                 case Position_Mode: Moto_Position_Loop();  break;
+                case MIT_Mode:      Moto_Mit_Loop();       break;
                 case IF_Mode:       Moto_IF_Loop();        break;
                 case SL_Speed_Mode: Moto_SL_Speed_Loop();  break;
                 case Identify_Mode: Moto_Identify_Step();  break;

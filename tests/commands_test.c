@@ -51,7 +51,7 @@ void Moto_Set_Mode(enum Moto_Mode x)
 {
     Moto_Set_State(moto_Stop);
     M0_Param.Mode = x;
-    if (x == Speed_Mode || x == Position_Mode) M0_Param.cur_ang_src = CUR_ANG_ENC;
+    if (x == Speed_Mode || x == Position_Mode || x == MIT_Mode) M0_Param.cur_ang_src = CUR_ANG_ENC;
 }
 uint8_t Moto_CurrentOffsetReady(void) { return offset_ready; }
 uint8_t Moto_ConfirmStopped(void) { return M0_Param.State == moto_Stop; }
@@ -190,11 +190,11 @@ int main(void)
         cmd(0x31,11);M0_Param.State=moto_Start;M0_Param.servo.phase=5;
         cmd(0xd1,0);cmd(0xd6,91);assert(!M0_Param.servo.pending && M0_Param.servo.ff==.7f);
         cmd(0xd6,30);assert(M0_Param.servo.pending==4);
-        cmd(0x77,256+202);assert(strstr(reply,"253,202,30600,"));
+        cmd(0x77,256+202);assert(strstr(reply,"253,202,30700,"));
         M0_Param=saved;
     }
     cmd(CMD_VOFA_GRP, 8); assert(M0_Param.vofa_grp == VOFA_GRP_IDENTIFY);
-    cmd(CMD_VOFA_GRP, 99); assert(M0_Param.vofa_grp == VOFA_GRP_SERVO);
+    cmd(CMD_VOFA_GRP, 99); assert(M0_Param.vofa_grp == VOFA_GRP_MIT);
     cmd(CMD_VOFA_GRP, 9); assert(M0_Param.vofa_grp == VOFA_GRP_COMPARE);
     {
         struct Moto_Param old=M0_Param;
@@ -287,7 +287,7 @@ int main(void)
         v[0]=5;v[1]=0.25f;v[2]=0.001f;v[10]=480;v[24]=24;
         Tune_Apply(v);
         cmd(0x70,128);
-        assert(!strncmp(reply,"\n@4310,1,254,0,30600,",21));
+        assert(!strncmp(reply,"\n@4310,1,254,0,30700,",21));
         puts(reply);
         tag=Tune_Tag(v);
         cmd(0x71,(float)tag);
@@ -369,7 +369,7 @@ int main(void)
         assert(!Fit_Valid((float[14]){[12]=0.03f}));
         for(unsigned page=194;page<=197;page++){
             uint32_t w[13]={0};w[2]=page; Fit_Status(w);
-            assert(w[3]==30600 && w[11]==tag);
+            assert(w[3]==30700 && w[11]==tag);
             assert(!memcmp(w+7,cf+4*(page-194),page==197?8:16));
         }
         { uint32_t w[13]={0};Fit_Health(w);assert(w[6]==g_enc.accepted && (w[4]&1));
@@ -451,6 +451,23 @@ int main(void)
         cmd(0x37,0);assert(!M0_Param.cog_test_ticks);
         puts("PASS compensation transaction, recovery, pulse, compare");
     }
+    cmd(CMD_STOP,0); cmd(CMD_IDLE,0);
+    M0_Param.calib_ok=healthy=offset_ready=1; M0_Param.spd_iq_max=1.2f;
+    M0_Param.cog_cal=M0_Param.smo_cal_on=0; g_enc.rpm=0;
+    cmd(0x31,12);cmd(0x0a,0);assert(M0_Param.Mode!=MIT_Mode);
+    cmd(0x0a,.1f);assert(M0_Param.Mode==MIT_Mode && M0_Param.State==moto_Stop);
+    cmd(0x01,0);assert(M0_Param.mit.phase==MIT_WAIT && M0_Param.mit.tag==3);
+    cmd(0xe0,3);cmd(0xe2,0);cmd(0xe6,3);assert(M0_Param.mit.phase==MIT_WAIT);
+    for(int trial=0;trial<4;trial++) {
+        cmd(0xe0,3);cmd(0xe1,trial==0?1.2f:.1f);cmd(0xe2,0);cmd(0xe3,.3f);
+        cmd(0xe4,.01f);cmd(0xe5,0);
+        if(trial==1)ticks+=101;
+        cmd(0xe6,trial==2?1:3);assert(M0_Param.mit.phase==(trial==3?MIT_ACTIVE:MIT_WAIT));
+    }
+    assert(M0_Param.mit.tag==4 && M0_Param.mit.ticks_left==10000);
+    cmd(0x77,256+205);assert(strstr(reply,"253,205,30700,"));
+    cmd(CMD_STOP,0);assert(M0_Param.State==moto_Stop);
+    puts("PASS MIT command transaction, range, timeout, stale tag and stop");
     puts("PASS: protocol, split frames, overflow, stop priority, command gates, query, calibration");
     return 0;
 }

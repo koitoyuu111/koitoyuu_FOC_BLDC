@@ -146,6 +146,8 @@
 #define VOFA_GRP_SL             (5u)    /* IF→SMO 无感速度环：修正观测角/wt/角差或转速差/n̂/实测/E_mag/pll_err/鉴相统计/重捕获/对齐量/速度参考/满足率 */
 #define VOFA_GRP_CALIB          (6u)    /* 校准模式：theta_off/enc_dir/有效/结果/机械角/命令角/角差/Id/Iq/Kp/模式/状态 */
 #define VOFA_GRP_COG            (7u)    /* 齿槽标定：状态/坏bin/实时电流/峰值/补偿/bin/已采/表项/角误差/转速/Iq/垫底 */
+#define VOFA_GRP_MIT            (12u)   /* MIT 机械轴阻抗、参考力矩与电流 */
+#define MIT_MAX_A               (1.0f)  /* 试验电流上限，还受速度环 Iq 限制 */
 #define VOFA_GRP_SERVO          (11u)   /* 多圈位置：目标/规划/反馈/跟踪差/目标差/规划速度/加速度/速度参考/速度反馈/Iq参考/Iq/阶段 */
 #define POS_LIMIT_DEG           (5760.0f) /* 每次使能的多圈目标范围为正负 16 圈 */
 #define VOFA_GRP_ENCFIT         (10u)   /* 编码器诊断：速度目标/机械角/修正角/原速/滤波速度/修正速度/角误差/Iq/开关/模式/状态/码值 */
@@ -177,7 +179,8 @@ enum Moto_Mode      /* 二级状态机 */
     Velocity_Mode,      /* 旧速度枚举，保留协议编号，实际使用 Speed_Mode */
     Location_Mode,      /* 位置（旧占位） */
     IF_Mode,            /* I/F 强拖 */
-    SL_Speed_Mode       /* 无感速度环 */
+    SL_Speed_Mode,      /* 无感速度环 */
+    MIT_Mode = 10       /* 机械轴阻抗控制 */
 };
 
 enum OL_Stage       /* 开环三个小阶段 */
@@ -218,6 +221,24 @@ typedef struct {
 
 /* 公共变量使用原工程字段名，以兼容 tune.def、标定、Keil 观察窗口及上位机。
  * tgt 为用户或外环目标，ref 为处理后的给定，meas 为测量值。 */
+/* 组 12 和诊断页 205 共用阶段编号。标定与参数 Flash 布局不使用此结构。 */
+enum MotoMitPhase
+{
+    MIT_IDLE = 0, MIT_CONFIGURED = 1, MIT_WAIT = 2, MIT_ACTIVE = 3,
+    MIT_EXPIRED = 4, MIT_FAULT = 5
+};
+typedef struct
+{
+    __IO float kt;                           /* 力矩常数 N·m/A */
+    __IO float target_rad, target_rad_s;     /* 使能点相对目标、机械角速度 */
+    __IO float kp, kd, ff_nm;                /* 刚度、阻尼、前馈力矩 */
+    __IO float origin_rad, position_rad;     /* 使能原点、相对反馈角 */
+    __IO float speed_rad_s, request_nm;      /* 实际角速度、限流前的请求力矩 */
+    __IO uint32_t ticks_left;                /* 本阶段剩余 ADC 拍数 */
+    __IO uint16_t tag;                       /* 非零事务序号 */
+    __IO uint8_t phase;                      /* 对应 MotoMitPhase */
+} MotoMitState;
+
 struct Moto_Param
 {
     /**** 状态 ****/
@@ -340,6 +361,7 @@ struct Moto_Param
     __IO float   ol_boost_v;        /* V/F 低频补偿电压 V */
     __IO float   ol_kvf;            /* V/F 斜率 V/Hz */
 
+    MotoMitState mit;             /* MIT 独立运行状态，仅 RAM */
     __IO float    n_cmd_rpm;        /* 开环设定转速 rpm */
 };
 
@@ -356,7 +378,8 @@ uint32_t Moto_HardwareFlags(void);
 /* 最近一次停机来源。数值由上位机直接解释，不能随枚举重排而改变。
  * 0 无，1 主动停止，2 急停，3 写入或擦除，4 切模式，5 标定，6 零偏校准。
  * 7 兜底，8 反馈或控制数值无效，9 零偏无效，10 初始化失败。
- * 11～14 对应 MotoPositionPhase 的跟随超限、堵转、定位超时和条件异常。 */
+ * 11～14 对应 MotoPositionPhase 的跟随超限、堵转、定位超时和条件异常。
+ * 15 MIT 等待或试验到期，16 MIT 越界或运行条件失效。 */
 extern volatile uint8_t g_stop_reason;
 
 extern uint8_t g_enc_dir_lock;  /* 编码器方向锁定 0=自动 1=手动（0x5F 设） */

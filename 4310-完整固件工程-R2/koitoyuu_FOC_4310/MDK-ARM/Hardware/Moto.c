@@ -834,6 +834,21 @@ void Moto_VOFA_BuildFrame(float *ch)
         break;
 
     /* 组 11 使用连续多圈角度（度），组 4 继续按单圈弧度上报。 */
+    case VOFA_GRP_MIT:
+        ch[0] = M0_Param.mit.target_rad;
+        ch[1] = M0_Param.mit.position_rad;
+        ch[2] = M0_Param.mit.target_rad_s;
+        ch[3] = M0_Param.mit.speed_rad_s;
+        ch[4] = M0_Param.mit.kp;
+        ch[5] = M0_Param.mit.kd;
+        ch[6] = M0_Param.mit.ff_nm;
+        ch[7] = M0_Param.mit.request_nm;
+        ch[8] = M0_Param.Mode == MIT_Mode ? M0_Param.Iq_tgt : 0.0f;
+        ch[9] = M0_Param.Iq;
+        ch[10] = M0_Param.mit.kt;
+        ch[11] = (float)M0_Param.mit.phase;
+        break;
+
     case VOFA_GRP_SERVO:
         ch[0] = M0_Param.servo.goal;
         ch[1] = M0_Param.servo.ref;
@@ -931,6 +946,15 @@ void Moto_Set_State(enum Moto_State x)
         PWM_Set_CCR_A(0);
         PWM_Set_CCR_B(0);
         PWM_Set_CCR_C(0);
+        if (M0_Param.Mode == MIT_Mode)
+        {
+            M0_Param.mit.ticks_left = 0u;
+            M0_Param.mit.request_nm = 0.0f;
+            if (M0_Param.mit.phase < MIT_EXPIRED)
+            {
+                M0_Param.mit.phase = (g_stop_reason == 8u) ? MIT_FAULT : MIT_IDLE;
+            }
+        }
         if (previous != moto_Stop)
         {
             if (g_stop_reason == 0u) { g_stop_reason = 7u; }
@@ -994,7 +1018,7 @@ void Moto_Set_Mode(enum Moto_Mode x)
     }
 
     /* 角度源跟着模式走 */
-    if ((x == Speed_Mode) || (x == Position_Mode))
+    if ((x == Speed_Mode) || (x == Position_Mode) || (x == MIT_Mode))
     {
         M0_Param.cur_ang_src = CUR_ANG_ENC;
     }
@@ -1005,6 +1029,7 @@ void Moto_Set_Mode(enum Moto_Mode x)
 
     /* ③ 最后写入新模式（此时电机已处于 moto_Stop，须显式发 0x01 使能才启动） */
     M0_Param.servo.pending = 0;
+    M0_Param.mit.phase = MIT_IDLE;
     M0_Param.Mode = x;
 }
 

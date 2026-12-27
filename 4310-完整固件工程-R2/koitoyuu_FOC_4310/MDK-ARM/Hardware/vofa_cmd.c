@@ -43,6 +43,7 @@ static uint8_t s_estop;
 #include "servo_cmd.inc"
 #include "comp_config.inc"
 #include "bench_cmd.inc"
+#include "mit_cmd.inc"
 
 /* 函数名  Vofa_Stop()    功能  停止控制并处理后台任务 */
 static void Vofa_Stop(uint8_t reason)
@@ -120,6 +121,8 @@ static void Vofa_Status(float v, uint8_t detail)
 /* 函数名  Vofa_CmdDispatch()    功能  按命令号检查条件并执行动作 */
 void Vofa_CmdDispatch(uint8_t cmd_id, float v)
 {
+    /* 事务不允许夹杂其他命令。停止、急停与只读应答仍走原路径。 */
+    if (cmd_id < CMD_MIT_BEGIN || cmd_id > CMD_MIT_COMMIT) { s_mit_rx.next = 0u; }
     if (cmd_id == CMD_TRACE_READ)
     {
         uint32_t words[13] = {0};
@@ -128,6 +131,7 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             words[0] = (uint32_t)v >> 8;
             words[1] = 253u;
             words[2] = (uint32_t)v & 255u;
+            if (words[2] == 205u) { Mit_Status(words); Reply_Words(words); return; }
             if (words[2] == 203u) { Comp_Status(words); Reply_Words(words); return; }
             if (words[2] == 204u) { Bench_Status(words); Reply_Words(words); return; }
             if (words[2] == 202u) { Servo_Status(words); Reply_Words(words); }
@@ -139,6 +143,12 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
         }
         return;
     }
+    /* MIT 运行期间屏蔽旧调参和运动命令，允许查询、停机、急停和退出至空闲。 */
+    if (M0_Param.Mode == MIT_Mode && M0_Param.State == moto_Start &&
+        (cmd_id < CMD_MIT_BEGIN || cmd_id > CMD_MIT_COMMIT) &&
+        cmd_id != CMD_STOP && cmd_id != CMD_EMERGENCY && cmd_id != CMD_IDLE &&
+        cmd_id != CMD_STATUS_QUERY && cmd_id != CMD_HW_QUERY && cmd_id != CMD_DIAG_QUERY &&
+        cmd_id != CMD_VOFA_GRP) { return; }
     if (cmd_id>=0xc2 && cmd_id<=0xc9) { Comp_Command(cmd_id,v); return; }
     if (comp_next && cmd_id!=CMD_HW_QUERY && cmd_id!=CMD_STATUS_QUERY && cmd_id!=CMD_DIAG_QUERY) {
         comp_next=0; comp_code=2;
@@ -177,6 +187,8 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
     {
         return;
     }
+    if (cmd_id == CMD_MIT_MODE) { Mit_Configure(v); return; }
+    if (cmd_id >= CMD_MIT_BEGIN && cmd_id <= CMD_MIT_COMMIT) { Mit_Command(cmd_id, v); return; }
     if ((cmd_id==CMD_POS_KP || cmd_id==CMD_POS_VMAX) && !Tune_Stopped()) return;
     if (cmd_id==0xd7 || cmd_id==0xd8) { Bench_Command(cmd_id,v); return; }
     if ((cmd_id>=0xd0 && cmd_id<=0xd6) || cmd_id==0xd9) { Servo_Command(cmd_id,v); return; }
@@ -215,7 +227,7 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
         case CMD_START:                             /* 0x01 启动 */
             {
                 uint8_t need_enc = (uint8_t)(M0_Param.Mode == Speed_Mode ||
-                    M0_Param.Mode == Position_Mode ||
+                    M0_Param.Mode == Position_Mode || M0_Param.Mode == MIT_Mode ||
                     (M0_Param.Mode == Current_Mode && M0_Param.cur_ang_src == CUR_ANG_ENC));
                 if (M0_Param.State != moto_Stop || M0_Param.Mode == IDLE_Mode ||
                     M0_Param.Mode == Identify_Mode || !Moto_CurrentOffsetReady() ||
@@ -235,6 +247,7 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
                     break;
                 }
 
+                if (M0_Param.Mode == MIT_Mode && !Mit_Arm()) { break; }
                 /* 先锚定目标角，再置 moto_Start，避免 20 kHz ISR 在启动首拍读到旧位置猛拉 */
                 if (M0_Param.Mode == Speed_Mode)
                 {
@@ -444,9 +457,9 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             }
             break;
 
-        case CMD_VOFA_GRP:                          /* 0x31 切显示组：0~11 */
+        case CMD_VOFA_GRP:                          /* 0x31 切显示组：0~12 */
         {
-            uint8_t g = (uint8_t)(_myClamp(v, 0.0f, (float)VOFA_GRP_SERVO) + 0.5f);
+            uint8_t g = (uint8_t)(_myClamp(v, 0.0f, (float)VOFA_GRP_MIT) + 0.5f);
             M0_Param.vofa_grp = g;
             break;
         }

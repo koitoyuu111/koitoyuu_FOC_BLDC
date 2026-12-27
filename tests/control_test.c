@@ -262,6 +262,27 @@ int main(void)
     }
     #undef S
 
+    pending=0; healthy=ready=1;
+    Moto_Set_State(moto_Stop);
+    M0_Param.Mode=MIT_Mode;M0_Param.vofa_grp=12;M0_Param.cur_ang_src=CUR_ANG_ENC;
+    M0_Param.spd_iq_max=.8f;M0_Param.calib_ok=1;M0_Param.Ts=.00005f;M0_Param.DC=24;
+    M0_Param.cur_kp=1;M0_Param.cur_ki=0;M0_Param.enc_dir=1;
+    g_enc.rpm=0;M0_Param.Id=M0_Param.Iq=0;
+    MotoMitState *m=&M0_Param.mit;
+    m->phase=MIT_WAIT;m->ticks_left=200;m->origin_rad=1;m->kt=.1f;
+    Moto_Set_State(moto_Start);tick(1);
+    assert(M0_Param.State==moto_Start && M0_Param.Iq_tgt==0);
+    m->phase=MIT_ACTIVE;m->ticks_left=10000;m->kp=.2f;m->kd=.02f;
+    m->target_rad=.1f;m->target_rad_s=1;m->ff_nm=.01f;
+    tick(1);assert(fabsf(M0_Param.Iq_tgt-.5f)<.0001f && M0_Param.cog_comp==0);
+    m->target_rad=-1;tick(9999);assert(M0_Param.Iq_tgt==-.8f);
+    tick(1);assert(m->phase==MIT_EXPIRED && M0_Param.State==moto_Stop && !M0_Param.Iq_tgt);
+    m->phase=MIT_ACTIVE;m->ticks_left=500;m->origin_rad=7.25f;
+    Moto_Set_State(moto_Start);tick(1);assert(fabsf(m->position_rad-.0331853f)<.0001f);
+    g_enc.rpm=160;tick(1);assert(m->phase==MIT_FAULT && g_stop_reason==16 && !M0_Param.Iq_tgt);
+    g_enc.rpm=0;
+    puts("PASS MIT torque, current clamp, wrap, deadline and speed protection");
+
     ADC1->JDR1 = 0;
     Moto_Calib_Restart();
     tick(1);

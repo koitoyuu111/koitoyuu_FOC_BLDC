@@ -2,7 +2,7 @@
 #define __VOFA_H_
 
 /* 统一调参、编码器、位置诊断与交付版本，独立于 Flash 记录格式。 */
-#define KOITOYUU_APP_VERSION 30600u
+#define KOITOYUU_APP_VERSION 30700u
 
 /* vofa.h  命令号、运行状态与收发入口。
  * VOFA_Init 注册端口，采样中断通过 VOFA_NeedFrame 判断是否组帧，主循环 VOFA_Poll 处理命令和发送。 */
@@ -53,6 +53,10 @@ enum VOFA_CmdId
     CMD_SPD_MODE        = 0x08,     /* 速度环模式 */
     CMD_POS_MODE        = 0x09,     /* 位置环模式 */
 
+    CMD_MIT_MODE        = 0x0A,     /* 停机配置 Kt 并选择 MIT，不自动使能 */
+    CMD_MIT_BEGIN       = 0xE0,     /* 页 205 的序号，E1～E5 依次为位置、速度、刚度、阻尼、前馈 */
+    CMD_MIT_COMMIT      = 0xE6,     /* 同序号提交一次限时试验 */
+
     CMD_OL_FREQ         = 0x10,     /* 开环电频率 Hz */
     CMD_OL_ACCEL        = 0x11,     /* 开环升频斜率 Hz/s */
     CMD_OL_ALIGN_I      = 0x12,     /* 对齐电流 A */
@@ -64,7 +68,7 @@ enum VOFA_CmdId
     CMD_IQ_TGT          = 0x21,     /* Iq 目标 A */
 
     CMD_ENC_EN          = 0x30,     /* 编码器使能 >=0.5 开 */
-    CMD_VOFA_GRP        = 0x31,     /* 显示组 0=VF 1=IF 2=电流 3=速度 4=位置 5=无感 6=校准 7=齿槽 8=参数辨识 9=齿槽对照 10=编码器诊断 11=位置诊断 */
+    CMD_VOFA_GRP        = 0x31,     /* 显示组 0=VF 1=IF 2=电流 3=速度 4=位置 5=无感 6=校准 7=齿槽 8=参数辨识 9=齿槽对照 10=编码器诊断 11=位置诊断 12=MIT阻抗 */
     CMD_SPD_EN          = 0x32,     /* 速度外环开关 */
     CMD_ENC_WIN         = 0x33,     /* 转速低通截止 Hz */
     CMD_ANG_KP          = 0x34,     /* 角度环 P: rpm/rad */
