@@ -231,7 +231,7 @@ static inline float ADC_To_Ampere(float offset, uint32_t raw)
 
 
 
-/* VOFA 显示组：按子系统分类，12 通道/组，0x31 发 0~9 切换 */
+/* VOFA 显示组：按子系统分类，12 通道/组，0x31 发 0~11 切换 */
 #define VOFA_GRP_VF             (0u)    /* V/F 开环：电频率/设定转速/实测/wt/三相电流/Id/Iq/Uq/|U|/阶段 */
 #define VOFA_GRP_IF             (1u)    /* I/F 开环：目标转速/实测/if_iq/Iq/Id/wt/编码器角/E_mag/n̂/|U|/升频 */
 #define VOFA_GRP_CUR            (2u)    /* 电流环整定：Id/Iq/Id_tgt/Iq_tgt/Ud/Uq/|U|/Kp/Ki/三相电流 */
@@ -240,6 +240,8 @@ static inline float ADC_To_Ampere(float offset, uint32_t raw)
 #define VOFA_GRP_SL             (5u)    /* IF→SMO 无感速度环：观测角/角差/n̂/实测/E_mag/pll_err/锁定质量/重捕获/对齐量/斜坡目标 */
 #define VOFA_GRP_CALIB          (6u)    /* 校准模式：theta_off/enc_dir/有效/结果/机械角/命令角/角差/Id/Iq/Kp/模式 */
 #define VOFA_GRP_COG            (7u)    /* 齿槽标定：状态/坏bin/实时电流/峰值/补偿/bin/已采/表项/角误差/转速/Iq/垫底 */
+#define VOFA_GRP_SERVO          (11u)
+#define POS_LIMIT_DEG           (5760.0f) /* +/-16 turns per enable */
 #define VOFA_GRP_ENCFIT         (10u)
 #define VOFA_GRP_COMPARE        (9u)    /* 齿槽对照与编码器阶次分析 */
 #define VOFA_GRP_IDENTIFY       (8u)    /* 参数辨识：阶段/结果/Id/Iq/Ud/Uq/Rs/Ls(mH)/V1/V2/稳态基准/电感计数 */
@@ -354,6 +356,10 @@ struct Moto_Param
     __IO uint16_t smo_cal_cnt;      /* 零偏校准计数 */
     __IO uint8_t  smo_cal_on;       /* 零偏校准进行中 */
 
+    struct {
+        __IO float request, ff, goal, ref, meas, velocity, accel;
+        __IO uint8_t pending, phase, auto_run, s_curve, fit;
+    } servo;
     __IO float    pos_tgt;          /* 位置目标机械角 rad */
     __IO float    pos_ref;          /* 斜坡后目标角 rad */
     __IO float    pos_kp;           /* 位置环 P：rpm/rad */
@@ -408,7 +414,7 @@ extern struct Moto_Param M0_Param;
 extern volatile uint32_t g_adc_sequences;
 extern volatile uint8_t g_init_step;
 uint32_t Moto_HardwareFlags(void);
-extern volatile uint8_t g_stop_reason;  /* 最后一次停机来源 0=没停过 1=0x02 2=0xFF 3=保存/擦除 4=切模式 5=标定流程 6=零点校准 7=兜底 8=反馈无效 9=电流零偏无效 10=初始化失败 */
+extern volatile uint8_t g_stop_reason;  /* 最后一次停机来源 0=没停过 1=0x02 2=0xFF 3=保存/擦除 4=切模式 5=标定流程 6=零点校准 7=兜底 8=反馈无效 9=电流零偏无效 10=初始化失败 11=跟随超限 12=堵转 13=定位超时 14=位置边界或反馈条件改变 */
 
 extern uint8_t g_enc_dir_lock;  /* 编码器方向锁定 0=自动 1=手动（0x5F 设） */
 

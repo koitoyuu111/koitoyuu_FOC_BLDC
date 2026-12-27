@@ -48,7 +48,8 @@ void Moto_OpenLoop_Angle(float t) {}
 void Moto_Open_Loop(void) {}
 void Moto_Speed_Loop(void) {}
 float Enc_MechRadDir(float d) { return 1.0f; }
-float Enc_MechFiltered(float t, float d) { return 1.0f; }
+static float fake_pos=1;
+float Enc_MechFiltered(float t, float d,float offset) { return fake_pos-offset; }
 void Moto_Speed_PI(float target) {}
 void Moto_IF_Loop(void) {}
 void Moto_SL_Speed_Loop(void) {}
@@ -160,6 +161,61 @@ int main(void)
     M0_Param.pos_tgt = 2.0f;
     tick(10);
     assert(M0_Param.pos_tgt == 2.0f);
+
+    /* Position loop uses production scheduler and planner with synthetic encoder. */
+    M0_Param.pos_acc=900; M0_Param.pos_vmax=60; M0_Param.pos_kp=480;
+    M0_Param.spd_iq_max=1.2f; M0_Param.vofa_grp=VOFA_GRP_SERVO;
+    M0_Param.cog_en=0; M0_Param.enc_dir=1;
+    #define S M0_Param.servo
+    for (int smooth=0;smooth<=1;smooth++) {
+        S.s_curve=smooth; S.ff=1;
+        fake_pos=359/RAD_DEG;
+        Moto_Set_State(moto_Start);
+        S.request=10/RAD_DEG; S.pending=1;
+        tick(20);
+        assert(fabsf(S.goal-370)<.001f);
+        float lastA=0, maxA=0;
+        for (int i=0;i<5000;i++) {
+            if (i==300) { assert(S.phase==5); S.pending=2; S.request=1080; }
+            if (i==420) { assert(S.velocity>59 && M0_Param.spd_ref>58); S.pending=2; S.request=-360; }
+            fake_pos=foc_wrap_2pi(S.ref/RAD_DEG);
+            tick(20);
+            assert(M0_Param.State==moto_Start && fabsf(S.accel)<901);
+            if (smooth) assert(fabsf(S.accel-lastA)<57);
+            lastA=S.accel; maxA=fmaxf(maxA,fabsf(lastA));
+        }
+        printf("PASS 359->370, retarget +60 RPM to negative, curve=%d maxAccel=%.2f end=%.4f\n",smooth,maxA,S.meas);
+        assert(S.phase==5 && fabsf(S.meas+360)<.001f && S.goal==-360);
+        S.pending=3; S.request=5;
+        for(int i=0;i<400;i++){fake_pos=foc_wrap_2pi(S.ref/RAD_DEG);tick(20);}
+        assert(S.phase==5 && S.goal==-355);
+        S.pending=4; S.request=30;
+        int changes=0;
+        for(int i=0;i<6000;i++){
+            float prev=S.goal;
+            fake_pos=foc_wrap_2pi(S.ref/RAD_DEG);tick(20);
+            changes+=S.goal!=prev;
+        }
+        assert(!S.auto_run && S.phase==5 && changes==6 && S.goal==-355);
+        Moto_Set_State(moto_Stop);
+        assert(!S.auto_run && !S.pending && !S.phase);
+    }
+    for(int reason=11;reason<=14;reason++) {
+        fake_pos=1; S.phase=0;
+        Moto_Set_State(moto_Start);
+        S.request=reason==11?90:reason==14?6000:10; S.pending=3;
+        if(reason==12) M0_Param.Iq_tgt=1.1f;
+        tick(50000);
+        assert(M0_Param.State==moto_Stop && g_stop_reason==reason && S.phase==reason);
+    }
+    S.phase=0; S.fit=3; g_enc.fit_ready=1; g_enc.fit_dir=1; g_enc.fit_error=.01f;
+    Moto_Set_State(moto_Start);tick(1200);
+    assert(fabsf(S.meas-0.99f*RAD_DEG)<.001f && S.phase==5);
+    S.pending=4; S.request=45; tick(20);assert(S.auto_run);
+    pending=CMD_STOP; tick(1);pending=0;
+    assert(!S.auto_run && !S.pending && !S.phase && M0_Param.State==moto_Stop);
+    puts("PASS servo protection, fit, settle, 3 returns and preemption");
+    #undef S
 
     ADC1->JDR1 = 0;
     Moto_Calib_Restart();

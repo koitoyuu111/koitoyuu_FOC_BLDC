@@ -177,8 +177,23 @@ int main(void)
     cmd(0x6e, 0.5f); assert(!strcmp(reply, "\n@4310,1,3,0\n"));
     cmd(0x07, 0); cmd(0x20, 2); cmd(0x21, -2);
     assert(M0_Param.Id_tgt == CUR_TGT_MAX_A && M0_Param.Iq_tgt == -CUR_TGT_MAX_A);
+    {
+        struct Moto_Param saved=M0_Param;
+        cmd(9,0); M0_Param.Id_tgt=M0_Param.Iq_tgt=0;
+        cmd(0x20,1);cmd(0x21,1);
+        assert(!M0_Param.Id_tgt && !M0_Param.Iq_tgt);
+        cmd(0xd0,900);cmd(0xd1,.7f);cmd(0xd2,1);cmd(0xd3,3);
+        assert(M0_Param.pos_acc==900 && M0_Param.servo.ff==.7f && M0_Param.servo.s_curve && !M0_Param.servo.fit);
+        cmd(0xd4,360);assert(!M0_Param.servo.pending);
+        cmd(0x57,1);assert(M0_Param.servo.pending==1);cmd(2,0);assert(!M0_Param.servo.pending);
+        cmd(0x31,11);M0_Param.State=moto_Start;M0_Param.servo.phase=5;
+        cmd(0xd1,0);cmd(0xd6,91);assert(!M0_Param.servo.pending && M0_Param.servo.ff==.7f);
+        cmd(0xd6,30);assert(M0_Param.servo.pending==4);
+        cmd(0x77,256+202);assert(strstr(reply,"253,202,30500,"));
+        M0_Param=saved;
+    }
     cmd(CMD_VOFA_GRP, 8); assert(M0_Param.vofa_grp == VOFA_GRP_IDENTIFY);
-    cmd(CMD_VOFA_GRP, 99); assert(M0_Param.vofa_grp == VOFA_GRP_ENCFIT);
+    cmd(CMD_VOFA_GRP, 99); assert(M0_Param.vofa_grp == VOFA_GRP_SERVO);
     cmd(CMD_VOFA_GRP, 9); assert(M0_Param.vofa_grp == VOFA_GRP_COMPARE);
     {
         struct Moto_Param old=M0_Param;
@@ -271,7 +286,7 @@ int main(void)
         v[0]=5;v[1]=0.25f;v[2]=0.001f;v[10]=480;v[24]=24;
         Tune_Apply(v);
         cmd(0x70,128);
-        assert(!strncmp(reply,"\n@4310,1,254,0,30400,",21));
+        assert(!strncmp(reply,"\n@4310,1,254,0,30500,",21));
         puts(reply);
         tag=Tune_Tag(v);
         cmd(0x71,(float)tag);
@@ -353,7 +368,7 @@ int main(void)
         assert(!Fit_Valid((float[14]){[12]=0.03f}));
         for(unsigned page=194;page<=197;page++){
             uint32_t w[13]={0};w[2]=page; Fit_Status(w);
-            assert(w[3]==30400 && w[11]==tag);
+            assert(w[3]==30500 && w[11]==tag);
             assert(!memcmp(w+7,cf+4*(page-194),page==197?8:16));
         }
         { uint32_t w[13]={0};Fit_Health(w);assert(w[6]==g_enc.accepted && (w[4]&1));

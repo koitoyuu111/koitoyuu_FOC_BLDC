@@ -798,6 +798,21 @@ void Moto_VOFA_BuildFrame(float *ch)
         break;
 
     /* ── 组8：参数辨识模式（0x5D 在线 Rs/Ls/编码器辨识）── */
+    case VOFA_GRP_SERVO:
+        ch[0] = M0_Param.servo.goal;
+        ch[1] = M0_Param.servo.ref;
+        ch[2] = M0_Param.servo.meas;
+        ch[3] = ch[1]-ch[2];
+        ch[4] = ch[0]-ch[2];
+        ch[5] = M0_Param.servo.velocity;
+        ch[6] = M0_Param.servo.accel;
+        ch[7] = M0_Param.spd_ref;
+        ch[8] = rpm_dir - ((M0_Param.servo.fit & 1u) && g_enc.fit_ready &&
+                g_enc.fit_dir == M0_Param.enc_dir ? g_enc.fit_delta : 0);
+        ch[9] = M0_Param.iq_applied_ref;
+        ch[10] = M0_Param.Iq;
+        ch[11] = (float)M0_Param.servo.phase;
+        break;
     case VOFA_GRP_ENCFIT:
     {
         uint8_t ready = (uint8_t)(g_enc.fit_ready && g_enc.fit_dir == M0_Param.enc_dir);
@@ -950,6 +965,7 @@ void Moto_Set_Mode(enum Moto_Mode x)
     }
 
     /* ③ 最后写入新模式（此时电机已处于 moto_Stop，须显式发 0x01 使能才启动） */
+    M0_Param.servo.pending = 0;
     M0_Param.Mode = x;
 }
 

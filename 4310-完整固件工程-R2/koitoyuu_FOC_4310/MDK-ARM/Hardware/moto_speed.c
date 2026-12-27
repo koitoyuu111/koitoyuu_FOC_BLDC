@@ -27,6 +27,8 @@ void Moto_Speed_PI(float spd_ref)
         !M0_Param.cog_cal && !M0_Param.ang_on && M0_Param.calib_ok) {
         n_fb -= g_enc.fit_delta;
     }
+    if (M0_Param.Mode==Position_Mode && (M0_Param.servo.fit & 1u) &&
+        g_enc.fit_ready && g_enc.fit_dir==M0_Param.enc_dir) n_fb -= g_enc.fit_delta;
     float kp = M0_Param.spd_kp;
     float ki = M0_Param.spd_ki;
     float iq_max = M0_Param.spd_iq_max;      /* 有感：用全局设定（默认 ±1.2 A） */

@@ -29,11 +29,13 @@ static void Vofa_AbortBgTasks(void)
 static uint8_t s_estop;
 #include "tune.inc"
 #include "speed_fit.inc"
+#include "servo_cmd.inc"
 
 static void Vofa_Stop(uint8_t reason)
 {
     g_stop_reason = reason;
     Vofa_AbortBgTasks();
+    M0_Param.servo.pending=0;
     M0_Param.if_target_rpm = 0.0f;
     M0_Param.ol_w = 0.0f;
     M0_Param.Id_tgt = M0_Param.Iq_tgt = 0.0f;
@@ -110,7 +112,8 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             words[0] = (uint32_t)v >> 8;
             words[1] = 253u;
             words[2] = (uint32_t)v & 255u;
-            if (words[2] == 198u) { Fit_Health(words); Reply_Words(words); }
+            if (words[2] == 202u) { Servo_Status(words); Reply_Words(words); }
+            else if (words[2] == 198u) { Fit_Health(words); Reply_Words(words); }
             else if (words[2] == 200u || words[2] == 201u) { Fit_TestReply(words); Reply_Words(words); }
             else if (words[2] == 199u) { Fit_CogStatus(words); Reply_Words(words); }
             else if (words[2] >= 194u && words[2] <= 197u) { Fit_Status(words); Reply_Words(words); }
@@ -152,6 +155,11 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
     {
         return;
     }
+    if ((cmd_id==CMD_POS_KP || cmd_id==CMD_POS_VMAX) && !Tune_Stopped()) return;
+    if (cmd_id>=0xd0 && cmd_id<=0xd6) { Servo_Command(cmd_id,v); return; }
+    if ((cmd_id == CMD_ID_TGT || cmd_id == CMD_IQ_TGT) && M0_Param.Mode!=Current_Mode &&
+        !(M0_Param.Mode==Speed_Mode && !M0_Param.spd_en)) return;
+    if (M0_Param.Mode==Position_Mode && (cmd_id==CMD_SPD_EN || cmd_id==CMD_OL_RPM)) return;
     if (cmd_id == 0xa0u) {
         /* Never change mode, enable, or base speed. Explicit one-shot only. */
         if(v==0.0f){M0_Param.sweep_tick=0; M0_Param.sweep_stable=0;return;}
@@ -212,6 +220,8 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
                 if (M0_Param.Mode == Position_Mode)
                 {
                     M0_Param.pos_ref = Enc_MechRadDir(M0_Param.enc_dir);
+                    if (!M0_Param.servo.pending) M0_Param.pos_tgt=M0_Param.pos_ref;
+                    M0_Param.servo.phase=0;
                 }
                 Moto_Set_State(moto_Start);
             }
@@ -418,9 +428,9 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             }
             break;
 
-        case CMD_VOFA_GRP:                          /* 0x31 切显示组：0~10 */
+        case CMD_VOFA_GRP:                          /* 0x31 切显示组：0~11 */
         {
-            uint8_t g = (uint8_t)(_myClamp(v, 0.0f, (float)VOFA_GRP_ENCFIT) + 0.5f);
+            uint8_t g = (uint8_t)(_myClamp(v, 0.0f, (float)VOFA_GRP_SERVO) + 0.5f);
             M0_Param.vofa_grp = g;
             break;
         }
@@ -548,7 +558,16 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
                 Moto_Set_Mode(Position_Mode);
             }
 
-            M0_Param.pos_tgt = v;
+            {
+                uint32_t mask=__get_PRIMASK();
+                __disable_irq();
+                if (!Vofa_ProtoStopPending() && !M0_Param.servo.auto_run) {
+                    M0_Param.pos_tgt = v;
+                    M0_Param.servo.request = v;
+                    M0_Param.servo.pending = 1;
+                }
+                __set_PRIMASK(mask);
+            }
             break;
 
         case CMD_POS_MODE:                          /* 0x09 切位置环模式（架构） */

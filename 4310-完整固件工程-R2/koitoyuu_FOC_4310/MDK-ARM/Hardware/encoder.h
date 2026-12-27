@@ -93,7 +93,7 @@ float    Enc_MechRad(void);
 float    Enc_MechRadDir(float enc_dir);
 
 /* 位置环用的机械角：一阶低通，Ts 为调用周期，enc_dir 为方向 ±1 */
-float    Enc_MechFiltered(float Ts, float enc_dir);
+float    Enc_MechFiltered(float Ts, float enc_dir, float offset);
 void     Enc_MechFiltered_Reset(void);
 
 /* 清测速历史。切模式和普通停机应保持连续采样。 */

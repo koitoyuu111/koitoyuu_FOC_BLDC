@@ -86,6 +86,7 @@ static void Fit_Apply(const float *c,int dir){
     uint8_t any=0;
     g_enc.fit_on=0;
     g_enc.fit_ready=0;
+    M0_Param.servo.fit=0;
     g_enc.fit_count=0;
     g_enc.fit_delta=g_enc.fit_error=0;
     g_enc.fit_x1=g_enc.fit_x2=g_enc.fit_y1=g_enc.fit_y2=0;
@@ -142,7 +143,7 @@ static void Fit_Health(uint32_t *w){
     uint32_t mask=__get_PRIMASK();
     uint32_t stopped=Tune_Stopped();
     __disable_irq();
-    w[3]=30400u;
+    w[3]=30500u;
     w[4]=stopped | (g_enc.en?2u:0u) | (Enc_IsHealthy()?4u:0u);
     w[5]=HAL_GetTick(); w[6]=g_enc.accepted; w[7]=g_enc.raw;
     w[8]=g_enc.timeout; w[9]=g_enc.glitch; w[10]=g_enc.losses; w[11]=g_enc.missed;
@@ -180,7 +181,7 @@ static void Fit_TestReply(uint32_t *w){
     memcpy(w+5,snap+5,7*sizeof(uint32_t));
 }
 static void Fit_CogStatus(uint32_t *w){
-    w[3]=30400u;
+    w[3]=30500u;
     w[4]=Tune_Stopped() | (Cog_IsValid()?2u:0u) | (M0_Param.cog_en?4u:0u);
     w[5]=M0_Param.cog_permille;
     w[6]=M0_Param.cog_delay_us;
@@ -199,7 +200,7 @@ static void Fit_CogSet(float v){
     M0_Param.cog_delay_us=packed%1024u;
 }
 static void Fit_Status(uint32_t *w){
-    w[3]=30400u;
+    w[3]=30500u;
     w[4]=(Tune_Stopped()?1u:0u)|(g_enc.fit_ready?2u:0u)|(g_enc.fit_on?4u:0u)|
          (fit_page?8u:0u)|(Fit_Match()?16u:0u)|(M0_Param.enc_dir<0?32u:0u)|
          (M0_Param.calib_ok?64u:0u)|(g_enc.fit_dir==M0_Param.enc_dir?128u:0u);

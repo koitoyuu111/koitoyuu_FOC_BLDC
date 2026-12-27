@@ -1,136 +1,197 @@
-/* 位置环
-
-  组成：Moto_Position_Loop（梯形速度规划 + 位置 P + 速度 PI + 电流环）。
-  依赖：位置外环在速度拍上再分频，见下面的 POS_DIV_OF_SPD。
- */
-
+/* 1 kHz signed planner. Coordinates in degrees, velocities in RPM.
+ * Each enable starts in turn zero. Only 0x57 can explicitly preload a target. */
 #include "Moto_Task.h"
-#include "Calib.h"
-#include "SMO.h"
 #include "vofa.h"
 #include <math.h>
 
-/* ---- 位置外环的两级分频 ----
- * 位置外环 1 kHz = 10 kHz 速度内环 ÷ 10。s_pos_div 数的是【速度拍】，
- * 所以判据必须用 POS_LOOP_DIV / SPD_LOOP_DIV，不能直接比 POS_LOOP_DIV
- * （那会变成 40 个原始拍 = 2 ms = 500 Hz）。
- * ⚠ 要求 POS_LOOP_DIV 是 SPD_LOOP_DIV 的整数倍。 */
 #if (POS_LOOP_DIV % SPD_LOOP_DIV) != 0
-#error "POS_LOOP_DIV 必须是 SPD_LOOP_DIV 的整数倍（位置环在速度拍上再分频）"
+#error "Position period must be a multiple of the speed period"
 #endif
-#define POS_DIV_OF_SPD      ((uint8_t)(POS_LOOP_DIV / SPD_LOOP_DIV))
+#define POS_DIV_OF_SPD (POS_LOOP_DIV / SPD_LOOP_DIV)
+#define RAD_DEG (360.0f / _2PI)
+#define POS_DT  ((float)POS_LOOP_DIV / Cur_Loop_Fre)
+#define DEG_STEP (6.0f * POS_DT)
+#define SMOOTH 32u
+#define P M0_Param
+#define Q M0_Param.servo
 
-static uint8_t s_pos_div = 0u;      /* 位置外环分频（数速度拍） */
-
-static float s_pos_v = 0.0f;         /* 当前轨迹速度 rad/s */
+static uint8_t s_pos_div;
+static float s_pos_v;
+static struct {
+    int32_t turns;
+    float path_err, ref_err, previous, path, smooth_v, delay[SMOOTH], home, span;
+    uint16_t settled, follow, stall, late, dwell;
+    uint8_t index, filled, tail, started, legs;
+} plan;
 
 void Moto_Position_Reset(void)
 {
-    s_pos_div = 0u;
-    s_pos_v = 0.0f;
+    s_pos_div = 0;
+    s_pos_v = 0;
+    plan.started = 0;
+    Q.pending = Q.auto_run = 0;
+    Q.velocity = Q.accel = 0;
+    if (Q.phase < 11) Q.phase = 0;
+}
+
+static void fault_stop(uint8_t reason)
+{
+    Q.phase = reason;
+    g_stop_reason = reason;
+    Moto_Set_State(moto_Stop);
+}
+
+/* Next velocity whose discrete braking distance fits. During a retarget the
+ * acceleration constraint wins, even if braking carries us past the goal. */
+static uint8_t trajectory(void)
+{
+    float dv = P.pos_acc * POS_DT;
+    float d = (Q.goal - plan.path) - plan.path_err;
+    float distance = fabsf(d) / DEG_STEP;
+    unsigned n = (unsigned)(sqrtf(0.25f + 2.0f * distance / dv) + 0.5f);
+    float vmax = (n ? distance/(float)n + 0.5f*(float)(n-1u)*dv : 0);
+    if (vmax > P.pos_vmax) vmax = P.pos_vmax;
+    float v = _myClamp(d < 0 ? -vmax : vmax, s_pos_v-dv, s_pos_v+dv);
+    float old = Q.velocity;
+    if (fabsf(d - v*DEG_STEP) < 0.00001f && fabsf(v) <= dv+0.0001f)
+    {
+        plan.path = Q.goal;
+        plan.path_err = 0;
+    } else {
+        float dx = v*DEG_STEP + plan.path_err;
+        float next = plan.path + dx;
+        plan.path_err = dx-(next-plan.path);
+        plan.path = next;
+    }
+    s_pos_v = v;
+    if (Q.s_curve) {
+        /* FIR average, bounded jerk <= 2*a/(32 ms), no loop or memset in ISR. */
+        float outgoing = plan.filled == SMOOTH ? plan.delay[plan.index] : 0;
+        if (plan.filled < SMOOTH) ++plan.filled;
+        plan.delay[plan.index] = v;
+        plan.index = (plan.index+1u) % SMOOTH;
+        plan.smooth_v += (v-outgoing) / (float)SMOOTH;
+        plan.tail = v != 0 ? SMOOTH : (plan.tail ? plan.tail-1u : 0u);
+        if (!plan.tail) plan.smooth_v = 0;
+        v = plan.smooth_v;
+    }
+    Q.velocity = v;
+    Q.accel = (v-old)/POS_DT;
+    float dx = v*DEG_STEP + plan.ref_err;
+    float next = Q.ref + dx;
+    plan.ref_err = dx-(next-Q.ref);
+    Q.ref = next;
+    if (!plan.tail && s_pos_v == 0 && plan.path == Q.goal) {
+        plan.ref_err = 0;
+        Q.ref = Q.goal;
+        return 1;
+    }
+    return 0;
+}
+
+static void begin_position(float angle)
+{
+    plan.started = 1;
+    plan.ref_err = plan.path_err = 0;
+    plan.previous = angle;
+    plan.turns = 0;
+    plan.index = plan.filled = plan.tail = plan.legs = 0;
+    plan.settled = plan.late = plan.stall = plan.follow = plan.dwell = 0;
+    plan.smooth_v = s_pos_v = Q.velocity = Q.accel = 0;
+    Q.goal = Q.ref = plan.path = angle * RAD_DEG;
+    Q.phase = 4;
+}
+
+static void target(float goal)
+{
+    Q.goal = goal;
+    /* Publish the wrapped value after the range check. */
+    plan.settled = plan.dwell = 0;
+    Q.phase = 1;
+}
+
+static void position_step(void)
+{
+    float a = Enc_MechFiltered(POS_DT, P.enc_dir, (Q.fit & 2u) ? g_enc.fit_error : 0);
+    float rpm = g_enc.rpm * P.enc_dir;
+    if (Q.fit && (!g_enc.fit_ready || g_enc.fit_dir != P.enc_dir)) {
+        fault_stop(14); return;
+    }
+    if (Q.fit & 1u) rpm -= g_enc.fit_delta;
+    if (!plan.started) begin_position(a);
+    float diff = a-plan.previous;
+    if (diff > _PI) --plan.turns;
+    if (diff < -_PI) ++plan.turns;
+    plan.previous = a;
+    Q.meas = (float)plan.turns*360.0f + a*RAD_DEG;
+    if (fabsf(Q.meas) > POS_LIMIT_DEG + 30) { fault_stop(14); return; }
+    if (Q.auto_run && P.vofa_grp != VOFA_GRP_SERVO) { fault_stop(14); return; }
+    uint8_t request = Q.pending;
+    if (request) {
+        float value = Q.request;
+        Q.pending = 0;
+        Q.auto_run = 0;
+        if (request == 1) {
+            /* Nearest equivalent angle to current planned reference. */
+            target(Q.ref + foc_wrap_pi(value - foc_wrap_2pi(Q.ref/RAD_DEG))*RAD_DEG);
+        } else if (request == 2) target(value);
+        else if (request == 3) target(Q.goal+value);
+        else if (request == 4 && Q.phase == 5 && P.vofa_grp == VOFA_GRP_SERVO) {
+            Q.auto_run = 1;
+            plan.home = Q.goal;
+            plan.span = value;
+            plan.legs = 6;
+            target(plan.home + value);
+        }
+        if (fabsf(Q.goal) > POS_LIMIT_DEG) { fault_stop(14); return; }
+    }
+    uint8_t done = trajectory();
+    if (fabsf(Q.ref)>POS_LIMIT_DEG+0.01f) { fault_stop(14); return; }
+    P.pos_ref = foc_wrap_2pi(Q.ref/RAD_DEG);
+    P.pos_tgt = foc_wrap_2pi(Q.goal/RAD_DEG);
+    P.pos_err = (Q.ref-Q.meas)/RAD_DEG;
+    P.ang_tgt = P.pos_ref;
+    P.ang_on = 1;
+    P.spd_ref = _myClamp(P.pos_kp*P.pos_err + Q.ff*Q.velocity, -P.pos_vmax, P.pos_vmax);
+    float err = fabsf(Q.ref-Q.meas);
+    /* Never time a normal long move from the final goal. */
+    plan.follow = err>25 ? plan.follow+1u : 0;
+    plan.stall = (err>2 && fabsf(rpm)<2 && fabsf(P.Iq_tgt)>=0.8f*P.spd_iq_max)
+                 ? plan.stall+1u : 0;
+    if (plan.follow >= 200u) { fault_stop(11); return; }
+    if (plan.stall >= 300u) { fault_stop(12); return; }
+    if (!done) {
+        Q.phase = fabsf(Q.accel)<0.1f ? 2 : (Q.velocity*Q.accel>0 ? 1 : 3);
+        plan.settled = plan.late = plan.dwell = 0;
+        return;
+    }
+    if (err<=0.2f && fabsf(rpm)<=2) {
+        if (plan.settled<50) ++plan.settled;
+    } else plan.settled = 0;
+    if (plan.settled<50) {
+        Q.phase = 4;
+        plan.dwell = 0;
+        if (++plan.late >= 2000u) fault_stop(13);
+        return;
+    }
+    plan.late = 0;
+    Q.phase = 5;
+    if (Q.auto_run && ++plan.dwell >= 500u) {
+        if (--plan.legs == 0) Q.auto_run = 0;
+        else target(plan.home + ((plan.legs & 1u) ? 0 : plan.span));
+    }
 }
 
 void Moto_Position_Loop(void)
 {
-    uint8_t do_speed;
-    uint8_t do_pos;
-
-    /* 两级分频：位置外环 1 kHz、速度内环恢复 **10 kHz** */
-    do_pos   = 0u;
-    do_speed = (uint8_t)((++g_spd_div >= SPD_LOOP_DIV) ? 1u : 0u);
-    if (do_speed != 0u)
-    {
-        g_spd_div = 0u;
-        /* 位置外环：在【速度拍】上再分频。
-         * ⚠ s_pos_div 数的是"速度拍"，不是原始拍 —— 所以判据是
-         * POS_LOOP_DIV/SPD_LOOP_DIV（20/2 = 10 个速度拍 = 20 个原始拍 = 1 ms），
-         * 不能直接比 POS_LOOP_DIV（那样会变成 40 个原始拍 = 2 ms = 500 Hz）。 */
-        if (++s_pos_div >= POS_DIV_OF_SPD) { s_pos_div = 0u; do_pos = 1u; }
+    if (++g_spd_div < SPD_LOOP_DIV) { Moto_Current_Loop(); return; }
+    g_spd_div = 0;
+    if (++s_pos_div >= POS_DIV_OF_SPD) {
+        s_pos_div = 0;
+        position_step();
+        if (P.State != moto_Start) return;
     }
-
-    if (do_speed == 0u)
-    {
-        Moto_Current_Loop();              /* 中间拍：只跑内环 */
-        return;
-    }
-
-    if (do_pos != 0u)
-    {
-        /* ============ 位置外环（1 kHz，Ts_pos = Ts × POS_LOOP_DIV = 1 ms）============ */
-        const float Ts_pos = M0_Param.Ts * (float)POS_LOOP_DIV;
-        /*不再直接用 enc_raw —— 改走【剔野值 + 一阶低通】的机械角。
-         * raw 角喂进 P=480 的位置环会被放大成满幅速度指令。详见上面那个函数。 */
-        const float a_meas = Enc_MechFiltered(Ts_pos, M0_Param.enc_dir);
-        float d;
-        float ang_e;
-        float spd_ref;
-
-        /* ① pos_ref 沿【梯形速度曲线】爬向 pos_tgt（改） */
-        {
-            const float acc_rad = (M0_Param.pos_acc / 60.0f) * _2PI;      /* rad/s² */
-            const float v_max   = (M0_Param.pos_vmax / 60.0f) * _2PI;  /* rad/s  */
-            float v_allow;      /* 刹车曲线允许的速度 */
-            float v_tgt;        /* 本拍期望速度     */
-            float dv;           /* 本拍允许的速度增量 */
-            float dist;
-
-            d = M0_Param.pos_tgt - M0_Param.pos_ref;
-            d = foc_wrap_pi(d);                             /* 目标差按最短路径 */
-            dist = fabsf(d);
-
-            /* 刹车曲线：v = √(2·a·dist)。dist = 0 时严格为 0，不会漏过目标 */
-            v_allow = sqrtf(2.0f * acc_rad * dist);
-            v_tgt   = (v_allow < v_max) ? v_allow : v_max;
-
-            /* 斜率受限（dv = a·Ts）：起步和换向都不冲击 */
-            dv = acc_rad * Ts_pos;
-            if (s_pos_v < v_tgt)
-            {
-                s_pos_v += dv;
-                if (s_pos_v > v_tgt) { s_pos_v = v_tgt; }
-            }
-            else if (s_pos_v > v_tgt)
-            {
-                s_pos_v -= dv;
-                if (s_pos_v < v_tgt) { s_pos_v = v_tgt; }
-            }
-
-            /* 硬保证不超刹车曲线 —— 防 s_pos_v 陈旧（切模式前残留），
-             * 或 pos_vmax / POS_ACC_RPM_S 在线改大导致冲过头。 */
-            if (s_pos_v > v_allow) { s_pos_v = v_allow; }
-            if (s_pos_v < 0.0f)    { s_pos_v = 0.0f; }
-
-            if (dist <= (s_pos_v * Ts_pos))
-            {
-                M0_Param.pos_ref = M0_Param.pos_tgt;    /* 到点：直接落位并停车 */
-                s_pos_v = 0.0f;
-            }
-            else
-            {
-                const float step = s_pos_v * Ts_pos;
-                M0_Param.pos_ref += (d > 0.0f) ? step : -step;
-            }
-
-            if (M0_Param.pos_ref >= _2PI) { M0_Param.pos_ref -= _2PI; }
-            if (M0_Param.pos_ref <  0.0f) { M0_Param.pos_ref += _2PI; }
-        }
-
-        /* ② 误差 = pos_ref − 实测角，卷 ±π */
-        ang_e = M0_Param.pos_ref - a_meas;
-        ang_e = foc_wrap_pi(ang_e);
-
-        /* ③ P → 速度目标，钳 ±pos_vmax */
-        spd_ref = M0_Param.pos_kp * ang_e;
-        if (spd_ref >  M0_Param.pos_vmax) { spd_ref =  M0_Param.pos_vmax; }
-        if (spd_ref < -M0_Param.pos_vmax) { spd_ref = -M0_Param.pos_vmax; }
-
-        M0_Param.pos_err = ang_e;
-        M0_Param.ang_tgt = M0_Param.pos_ref;    /* ang_tgt 同步，通道兼容 */
-        M0_Param.ang_on  = 1u;
-        M0_Param.spd_ref = spd_ref;             /* 交给速度内环保持，下面 10 kHz 沿用 */
-    }
-
-    /* ============ 速度内环（10 kHz）============
-     * 非位置拍传 M0_Param.spd_ref 自己 → 沿用上一次位置环算出的目标。 */
-    Moto_Speed_PI(M0_Param.spd_ref);
+    Moto_Speed_PI(P.spd_ref);
 }
+#undef Q
+#undef P

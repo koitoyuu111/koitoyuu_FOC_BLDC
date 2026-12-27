@@ -557,9 +557,11 @@ float Enc_MechRadDir(float enc_dir)
 /* ============================================================================
  *  位置环用的机械角（一阶低通，带方向统一）
  * ==========================================================================*/
-float Enc_MechFiltered(float Ts, float enc_dir)
+float Enc_MechFiltered(float Ts, float enc_dir, float offset)
 {
-    float raw = Enc_MechRadDir(enc_dir);
+    float raw = Enc_MechRadDir(enc_dir) - offset;
+    if (raw < 0) raw += ENC_2PI;
+    if (raw >= ENC_2PI) raw -= ENC_2PI;
     float x, a, d;
 
     if (s_mfilt_y < 0.0f) { s_mfilt_y = raw; return raw; }   /* 首拍直接跟随 */
