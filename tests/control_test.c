@@ -27,7 +27,11 @@ uint32_t HAL_GetTick(void);
 
 #include "Moto_Task.c"
 #include "moto_current.c"
+/* 位置保护试验注入固定转矩，不让速度环覆盖它。无感路径使用生产速度 PI。 */
+static void fake_position_pi(float target) { Moto_Current_Loop(); }
+#define Moto_Speed_PI fake_position_pi
 #include "moto_pos.c"
+#undef Moto_Speed_PI
 #include "control_functions.inc"
 #include "moto_openloop.c"
 #include "moto_sl.c"
@@ -52,11 +56,11 @@ static unsigned pwm_updates;
 void Moto_upDate(struct Moto_Param *m) { ++pwm_updates; }
 void Moto_VOFA_Update(void) {}
 
-void Moto_Speed_Loop(void) {}
+#include "moto_speed.c"
 float Enc_MechRadDir(float d) { return 1.0f; }
 static float fake_pos=1;
 float Enc_MechFiltered(float t, float d,float offset) { return fake_pos-offset; }
-void Moto_Speed_PI(float target) { Moto_Current_Loop(); }
+
 void Moto_Identify_Step(void) {}
 
 uint32_t HAL_GetTick(void)
@@ -101,6 +105,49 @@ static void sl_start(enum Moto_Mode mode, float rpm)
     Moto_Set_State(moto_Start);
 }
 
+/* 用录波中的约 82° 初始夹角，检查整个过渡及保护。外设反馈由试验注入。 */
+static void test_handoff(void)
+{
+    float ch[12];
+    for (int sign=-1; sign<=1; sign+=2) {
+        sl_start(IF_Mode,sign*200);
+        M0_Param.spd_iq_max=.5f;
+        M0_Param.spd_kp=SPD_KP_DEF;
+        M0_Param.spd_ki=SPD_KI_DEF;
+        M0_Param.Id=g_sl_id_ref_a=0;
+        M0_Param.Iq=M0_Param.iq_applied_ref=sign*.45f;
+        SMO.theta_e=foc_wrap_2pi(M0_Param.wt+sign*82*_PI/180);
+        SMO.n_rpm=sign*200;SMO.E_mag=3;
+        SMO.omega_e=M0_Param.w=M0_Param.ol_w;
+        assert(Moto_SL_Engage());
+        float d=0,q=M0_Param.Iq_tgt;
+        Moto_SL_Reference(&d,&q);
+        assert(fabsf(d)<1e-5f && fabsf(q-sign*.45f)<1e-5f);
+        assert(fabsf(M0_Param.spd_integ-sign*.03f)<1e-6f);
+        read_handoff(ch);
+        assert(ch[0]==sign*200 && ch[11]==64 && fabsf(ch[10]-sign*.06263f)<.0001f);
+        g_enc.missed=1;read_handoff(ch);assert(ch[11]==-64);g_enc.missed=0;
+        float last=g_sl_align_off,prev_q=q,prev_d=d;
+        for(unsigned i=0;i<SL_BLEND_N;i++) {
+            sl_tick(sign*200,3);
+            assert(fabsf(g_sl_align_off)<=fabsf(last) && fabsf(last-g_sl_align_off)<.002f);
+            assert(hypotf(prev_q-M0_Param.iq_applied_ref,prev_d-g_sl_id_ref_a)<.002f);
+            last=g_sl_align_off;prev_d=g_sl_id_ref_a;prev_q=M0_Param.iq_applied_ref;
+        }
+        assert(!last && !prev_d && fabsf(prev_q-sign*.03f)<1e-5f);
+        read_handoff(ch);assert(ch[11]==65 && ch[3]==sign*200);
+        for(unsigned i=1;i<SL_AUTO_DN_N;i++)sl_tick(sign*100,1.5f);
+        assert(Moto_SL_Stage()==65);
+        sl_tick(sign*100,1.5f);
+        assert(Moto_SL_Stage()==66 && VOFA_CalibResult==40 && M0_Param.State==moto_Stop);
+    }
+    sl_start(IF_Mode,200);
+    for(unsigned i=0;i<SL_AUTO_UP_N;i++)sl_tick(200,3);
+    for(unsigned i=0;i<SL_TIMEOUT_N;i++)sl_tick(200,.7f);
+    assert(Moto_SL_Stage()==66 && VOFA_CalibResult==41);
+    puts("PASS group 13, +/-82 deg handoff, projected current, PI takeover, timeout and underspeed");
+}
+
 static void test_sensorless(void)
 {
     for (unsigned path = 0; path < 2; ++path) {
@@ -139,7 +186,7 @@ static void test_sensorless(void)
     SMO.n_rpm=-200;assert(!Moto_SL_Engage());
     SMO.n_rpm=200;SMO.reacq_cnt=SL_LOST_REACQ;assert(!Moto_SL_Engage());
     SMO.reacq_cnt=0;SMO.lock_quality=1;assert(!Moto_SL_Engage());SMO.lock_quality=0;
-    M0_Param.cur_i_q=.25f;M0_Param.Iq=.1f;M0_Param.spd_iq_max=.012f;
+    M0_Param.w=SMO.omega_e;M0_Param.cur_i_q=.25f;M0_Param.Iq=.1f;M0_Param.spd_iq_max=.012f;
     assert(Moto_SL_Engage() && M0_Param.cur_i_q==.25f && M0_Param.Iq_tgt==.012f);
     assert(!Moto_SL_Engage() && M0_Param.State==moto_Start);
     M0_Param.if_target_rpm=M0_Param.spd_target_rpm=0;
@@ -405,6 +452,7 @@ int main(void)
     g_enc.rpm=0;
     puts("PASS MIT torque, current clamp, wrap, deadline and speed protection");
 
+    test_handoff();
     test_sensorless();
     ADC1->JDR1 = 0;
     Moto_Calib_Restart();

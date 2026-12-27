@@ -866,6 +866,22 @@ void Moto_VOFA_BuildFrame(float *ch)
         break;
 
     /* 组 11 使用连续多圈角度（度），组 4 继续按单圈弧度上报。 */
+    /* 组 13 仅观察，不改变角度源。编码器无效时用负阶段码标记，避免极值撑大纵轴。 */
+    case VOFA_GRP_HANDOFF:
+        ch[0]  = M0_Param.if_target_rpm;
+        ch[1]  = rpm_dir;
+        ch[2]  = SMO.n_rpm;
+        ch[3]  = g_sl_spd_ref;
+        ch[4]  = M0_Param.Id;
+        ch[5]  = M0_Param.Iq;
+        ch[6]  = g_sl_id_ref_a;
+        ch[7]  = M0_Param.iq_applied_ref;
+        ch[8]  = M0_Param.spd_integ;
+        ch[9]  = g_sl_align_off;
+        ch[10] = Moto_SL_TorqueCurrent();
+        ch[11] = (M0_Param.calib_ok && Enc_IsHealthy() && !g_enc.missed ? 1.0f : -1.0f) * Moto_SL_Stage();
+        break;
+
     case VOFA_GRP_MIT:
         ch[0] = M0_Param.mit.target_rad;
         ch[1] = M0_Param.mit.position_rad;

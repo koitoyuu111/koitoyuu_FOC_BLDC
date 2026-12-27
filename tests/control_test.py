@@ -33,6 +33,9 @@ def main():
     start = motor.index("case VOFA_GRP_SL:")
     functions.append("static void read_smo(float *ch){ float rpm_dir=g_enc.rpm*M0_Param.enc_dir; "
                      "switch (VOFA_GRP_SL) {" + motor[start:motor.index("break;", start)] + "break; }}}")
+    start = motor.index("case VOFA_GRP_HANDOFF:")
+    functions.append("static void read_handoff(float *ch){ float rpm_dir=g_enc.rpm*M0_Param.enc_dir; "
+                     "switch (VOFA_GRP_HANDOFF) {" + motor[start:motor.index("break;", start)] + "break; }}")
     for name in ("_my_sinf", "_my_cosf"):
         start = motor.index("float " + name + "(")
         functions.append(motor[start:motor.index("\n}", start) + 2])

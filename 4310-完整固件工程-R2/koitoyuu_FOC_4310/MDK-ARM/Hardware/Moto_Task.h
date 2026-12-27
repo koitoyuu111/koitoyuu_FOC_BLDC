@@ -70,5 +70,12 @@ extern float g_sl_spd_ref;
 /* 组 5 的 CH11，当前窗口满足率（%）。禁用或非适用模式时为 −1。 */
 extern float g_sl_auto_dbg;
 
+/* 无感交接仅作用于 SMO 角度源，电流轴参考和历史量逐拍同步换基。 */
+void Moto_SL_Reference(float *id_a, float *iq_a);
+void Moto_Current_Rotate(float step_rad);
+uint8_t Moto_SL_Stage(void);
+float Moto_SL_TorqueCurrent(void);
+extern float g_sl_id_ref_a;   /* 组 13 实际送入电流 PI 的 d 轴参考 */
+
 
 #endif // __MOTO_TASK_H_

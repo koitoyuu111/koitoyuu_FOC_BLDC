@@ -460,9 +460,9 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             }
             break;
 
-        case CMD_VOFA_GRP:                          /* 0x31 切显示组：0~12 */
+        case CMD_VOFA_GRP:                          /* 0x31 切显示组：0~13 */
         {
-            uint8_t g = (uint8_t)(_myClamp(v, 0.0f, (float)VOFA_GRP_MIT) + 0.5f);
+            uint8_t g = (uint8_t)(_myClamp(v, 0.0f, (float)VOFA_GRP_HANDOFF) + 0.5f);
             M0_Param.vofa_grp = g;
             break;
         }

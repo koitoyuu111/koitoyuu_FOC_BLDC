@@ -19,6 +19,7 @@
  *   Moto_Current_ClearInteg()        清零 d、q 两轴电压积分状态
  *   Moto_Current_Reset()             清理本次运行的积分、斜坡、滤波和补偿状态
  *   Moto_Current_SetIqRef()          用给定电流初始化 q 轴斜坡状态
+ *   Moto_Current_Rotate()           交接时同步旋转电流反馈历史和积分电压
  *   Cur_LimitReference()             按最大参考电流等比例缩放 dq 矢量
  *   Cur_SelectAngle()                按角度源生成本拍的换相角和电角速度
  *   Cur_FilterFeedback()             分别限制 d、q 轴反馈的单拍突变
@@ -58,6 +59,7 @@ static float s_prev_alpha_v, s_prev_beta_v;
 #include "moto_trace.inc"
 /* 给定斜坡的跨拍状态与齿槽渐变计数。停机后从零重建。 */
 static uint16_t s_cog_ticks;
+float g_sl_id_ref_a;
 static float s_id_ramp_a = 0.0f;
 static float s_iq_ramp_a = 0.0f;
 
@@ -208,6 +210,7 @@ void Moto_Current_Reset(void)
     s_prev_alpha_v = 0.0f;
     s_prev_beta_v = 0.0f;
     s_cog_ticks = 0u;
+    g_sl_id_ref_a = 0.0f;
     M0_Param.iq_applied_ref = 0.0f;
     M0_Param.cog_test_ticks = 0u;
     Trace_Interrupted();
@@ -238,6 +241,32 @@ void Moto_Current_SetIqRef(float iq_a)
 {
     if (!isfinite(iq_a)) { iq_a = 0.0f; }
     s_iq_ramp_a = iq_a;
+}
+
+/***********************************************************
+ * 函数名  Moto_Current_Rotate()
+ * @brief  在 Park 坐标轴额外转动时保持反馈历史与电压矢量的物理方向
+ * @param  step_rad 为本拍释放的交接角，单位电角 rad，不含正常转子运动。
+ * @note   只在 100 ms 交接内调用。单拍最大 1.5π/2000 rad，用小角近似。
+ *         反电势前馈在 q 轴，随积分电压一起旋转后再扣除。等电感解耦随参考旋转。
+ ***********************************************************/
+void Moto_Current_Rotate(float step_rad)
+{
+    const float sn = step_rad;
+    const float cs = 1.0f - 0.5f * step_rad * step_rad;
+    const float old_d = s_id_feedback_a;
+    const float ud = M0_Param.cur_i_d;
+#if CUR_FF_ENABLE
+    const float emf_v = M0_Param.w * MOTOR_PSI_F;
+#else
+    const float emf_v = 0.0f;
+#endif
+    const float uq = M0_Param.cur_i_q + emf_v;
+
+    s_id_feedback_a = cs * old_d + sn * s_iq_feedback_a;
+    s_iq_feedback_a = cs * s_iq_feedback_a - sn * old_d;
+    M0_Param.cur_i_d = cs * ud + sn * uq;
+    M0_Param.cur_i_q = cs * uq - sn * ud - emf_v;
 }
 
 /***********************************************************
@@ -283,18 +312,6 @@ static void Cur_SelectAngle(float dt_s)
         /* 使用观测角，扣除静态偏置和切换对齐量。 */
         float angle_rad = SMO.theta_e - M0_Param.smo_zero_off - g_sl_align_off;
         angle_rad = foc_wrap_2pi(angle_rad);
-
-        /* 从开环切入观测角时逐拍衰减对齐差，避免直接跳到新的坐标系。 */
-        if (g_sl_align_off > 0.0f)
-        {
-            g_sl_align_off *= SL_ALIGN_DECAY;
-            if (g_sl_align_off < SL_ALIGN_EPS) { g_sl_align_off = 0.0f; }
-        }
-        else if (g_sl_align_off < 0.0f)
-        {
-            g_sl_align_off *= SL_ALIGN_DECAY;
-            if (g_sl_align_off > -SL_ALIGN_EPS) { g_sl_align_off = 0.0f; }
-        }
 
         M0_Param.wt = angle_rad;
         M0_Param.w  = SMO.omega_e;
@@ -370,6 +387,11 @@ static void Cur_RampReference(float step_a)
         iq_ref_a = 0.0f;
     }
 
+    if (M0_Param.cur_ang_src == CUR_ANG_SMO)
+    {
+        /* 速度 PI 输出为转子系转矩电流，转换后送往本拍实际 Park 坐标系。 */
+        Moto_SL_Reference(&id_ref_a, &iq_ref_a);
+    }
     if ((M0_Param.Mode == Speed_Mode) || (M0_Param.cur_ang_src == CUR_ANG_SMO))
     {
         s_id_ramp_a = id_ref_a;
@@ -574,6 +596,7 @@ void Moto_Current_Loop(void)
         return;
     }
     Cur_LimitReference(&id_ref_a, &iq_ref_a);
+    g_sl_id_ref_a = id_ref_a;
     M0_Param.iq_applied_ref = iq_ref_a;
 
     /* 两轴共享增益但分别保存积分电压。这里的 cur_ki 已乘过电流周期。 */

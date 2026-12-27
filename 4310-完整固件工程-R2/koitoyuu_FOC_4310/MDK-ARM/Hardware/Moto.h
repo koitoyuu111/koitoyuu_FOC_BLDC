@@ -89,8 +89,10 @@
 #define SL_AUTO_DN_PCT          (60u)       /* %，窗口内满足率达到此值就退 */
 
 #define SL_REV_ENGAGE_EN        (1)         /* 1 = 反转也允许切无感；0 = 反转只走 I/F */
-#define SL_ALIGN_DECAY          (0.9998f)   /* 切换时角度偏置每拍衰减系数，τ ≈ 0.25 s */
-#define SL_ALIGN_EPS            (1e-4f)     /* rad，小于此偏置直接归零 */
+#define SL_BLEND_N              MOTO_TICKS_MS(MOTO_CURRENT_HZ, 100u) /* 坐标与励磁分量交接 */
+#define SL_TORQUE_N             MOTO_TICKS_MS(MOTO_CURRENT_HZ, 8u)   /* 超出积分预置的转矩分量渐退 */
+#define SL_TRACK_N              MOTO_TICKS_MS(MOTO_CURRENT_HZ, 20u)  /* 交接结束前连续观测有效 */
+#define SL_TIMEOUT_N            MOTO_TICKS_MS(MOTO_CURRENT_HZ, 300u) /* 长时间未确认则停机 */
 
 #define CUR_FF_ENABLE           (1u)        /* 反电势/解耦前馈总开关 */
 #define MOTOR_PSI_F             (OL_VF_Kvf_V_PerHz / _2PI)  /* 磁链 ψf Wb */
@@ -147,6 +149,7 @@
 #define VOFA_GRP_SL             (5u)    /* IF→SMO 无感速度环：观测电角/编码器电角/电角差/估速/实速/E_mag/阶段/鉴相统计/重捕获/对齐量/速度参考/满足率 */
 #define VOFA_GRP_CALIB          (6u)    /* 校准模式：theta_off/enc_dir/有效/结果/机械角/命令角/角差/Id/Iq/Kp/模式/状态 */
 #define VOFA_GRP_COG            (7u)    /* 齿槽标定：状态/坏bin/实时电流/峰值/补偿/bin/已采/表项/角误差/转速/Iq/垫底 */
+#define VOFA_GRP_HANDOFF        (13u)   /* 无感交接：速度、dq 参考与反馈、速度积分、相位差、转矩电流和阶段 */
 #define VOFA_GRP_MIT            (12u)   /* MIT 机械轴阻抗、参考力矩与电流 */
 #define MIT_MAX_A               (1.0f)  /* 试验电流上限，还受速度环 Iq 限制 */
 #define VOFA_GRP_SERVO          (11u)   /* 多圈位置：目标/规划/反馈/跟踪差/目标差/规划速度/加速度/速度参考/速度反馈/Iq参考/Iq/阶段 */
