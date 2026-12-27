@@ -8,6 +8,8 @@ static struct { uint32_t JDR1; } adc;
 #define ADC1 (&adc)
 #define ADC2 (&adc)
 #include "moto_current.c"
+/* 此单测只覆盖有感阻尼，无感交接由 control_test 调用真实实现。 */
+void Moto_SL_Reference(float *d, float *q) { (void)d; (void)q; }
 
 struct Moto_Param M0_Param;
 volatile uint8_t g_stop_reason;
