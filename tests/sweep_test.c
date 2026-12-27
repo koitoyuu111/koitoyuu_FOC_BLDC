@@ -18,7 +18,7 @@ static void sweep(float gain,int sign,int active,int hz){
     M0_Param.spd_kp=.003f;M0_Param.spd_ki=.16f;M0_Param.spd_iq_max=1.2f;
     Enc_SetEnabled(0); Enc_SetEnabled(1);Enc_SetLpfFc(280);Enc_Update();
     g_enc.fit_dir=1;g_enc.fit_ready=1;g_enc.fit_on=active;
-    for(int i=0;i<=256;i++)g_enc.fit_lut[i]=lround(.075*pi/180*1e6*sin(8*2*pi*i/256));
+    for(unsigned i=0;i<=ENC_FIT_N;i++)g_enc.fit_lut[i]=lround(.075*pi/180*1e6*sin(8*2*pi*i/ENC_FIT_N));
     acquire(0);
     for(int i=0;i<70000;i++){
         double p=2*pi*i*hz*dt;

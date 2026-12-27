@@ -110,12 +110,16 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             words[0] = (uint32_t)v >> 8;
             words[1] = 253u;
             words[2] = (uint32_t)v & 255u;
-            if (words[2] == 194u) { Fit_Status(words); Reply_Words(words); }
+            if (words[2] == 198u) { Fit_Health(words); Reply_Words(words); }
+            else if (words[2] == 199u) { Fit_CogStatus(words); Reply_Words(words); }
+            else if (words[2] >= 194u && words[2] <= 197u) { Fit_Status(words); Reply_Words(words); }
             else if (Trace_Page(words[2], words)) Reply_Words(words);
         }
         return;
     }
-    if (cmd_id >= 0x78 && cmd_id <= 0x7f) { Fit_Command(cmd_id,v); return; }
+    if (cmd_id == 0xc0) { Fit_CogSet(v); return; }
+    if ((cmd_id >= 0xb0 && cmd_id <= 0xbf) || cmd_id == 0x7e || cmd_id == 0x7f) { Fit_Command(cmd_id,v); return; }
+    fit_next=0;
     if (Tune_Dispatch(cmd_id, v)) { return; }
     if (cmd_id == CMD_STATUS_QUERY || cmd_id == CMD_HW_QUERY)
     {

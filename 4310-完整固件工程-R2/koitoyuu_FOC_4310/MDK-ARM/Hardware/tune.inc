@@ -1,4 +1,4 @@
-/* 4310 App 3.3.0. Included by vofa_cmd.c, foreground only. No target, mode,
+/* 4310 App 3.4.0. Included by vofa_cmd.c, foreground only. No target, mode,
  * enable command or calibration record belongs to the tuning flash bank. */
 #include <string.h>
 #define TUNE_VERSION 30100u
@@ -233,7 +233,7 @@ static void Tune_Reply(uint32_t request)
     f[0]=request>>7;
     f[1]=254;
     f[2]=request&127u;
-    f[3]=30300u;  /* App version. Flash layout stays 30100. */
+    f[3]=30400u;  /* App version. Flash layout stays 30100. */
     f[4]=tune_flags | ((uint32_t)tune_code<<8) | ((uint32_t)tune_tx<<16);
     f[5]=tune_seq;
     f[6]=TUNE_TOTAL;

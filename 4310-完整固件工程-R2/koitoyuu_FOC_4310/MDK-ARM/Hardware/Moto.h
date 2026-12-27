@@ -361,6 +361,9 @@ struct Moto_Param
     __IO float    pos_err;          /* 位置误差 rad */
 
 
+    __IO uint16_t cog_permille, cog_delay_us; /* stopped-only, RAM */
+    __IO int32_t cog_friction_ua;
+    __IO uint8_t cog_friction_valid;
     __IO uint8_t  cog_en;           /* 1 = 齿槽前馈开 */
     __IO uint8_t  cog_cal;          /* 1 = 齿槽标定中（此时不加补偿） */
     __IO float    cog_hold_iq;      /* 标定期间 Iq 下限 A（0 = 不垫底） */

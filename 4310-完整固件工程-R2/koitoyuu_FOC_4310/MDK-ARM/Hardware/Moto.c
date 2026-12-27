@@ -557,6 +557,8 @@ void Moto_Init(void)
 
     /* 齿槽前馈（10-08 加）：默认关，标定后手动开；
      * 表本身在 Calib_Load() 里从 Flash 读进来（读不到就保持无效）。 */
+    M0_Param.cog_permille=1000;
+    M0_Param.cog_delay_us=(uint16_t)(COG_COMP_DELAY_S*1e6f+0.5f);
     M0_Param.cog_en   = 0u;
     M0_Param.cog_cal  = 0u;
     M0_Param.cog_comp = 0.0f;

@@ -13,6 +13,7 @@
 #include "main.h"
 
 /* ---------------- 分辨率 ---------------- */
+#define ENC_FIT_N           1024u
 #define ENC_BITS            (21)                        /* MT6835 21 位 */
 #define ENC_RES             (1u << ENC_BITS)            /* 2097152 码/圈 */
 #define ENC_RES_I           ((int32_t)ENC_RES)          /* 有符号版，取模用 */
@@ -57,7 +58,8 @@ typedef struct
     volatile uint8_t fit_ready, fit_on, fit_count;
     volatile int8_t fit_dir;
     volatile float fit_error, fit_delta;
-    int16_t fit_lut[257]; /* microradians, periodic endpoint */
+    volatile uint32_t accepted;
+    int16_t fit_lut[ENC_FIT_N+1u]; /* microradians, periodic endpoint */
     float fit_history[6], fit_x1, fit_x2, fit_y1, fit_y2;
 } Enc_Data_t;
 

@@ -271,7 +271,7 @@ int main(void)
         v[0]=5;v[1]=0.25f;v[2]=0.001f;v[10]=480;v[24]=24;
         Tune_Apply(v);
         cmd(0x70,128);
-        assert(!strncmp(reply,"\n@4310,1,254,0,30300,",21));
+        assert(!strncmp(reply,"\n@4310,1,254,0,30400,",21));
         puts(reply);
         tag=Tune_Tag(v);
         cmd(0x71,(float)tag);
@@ -336,13 +336,28 @@ int main(void)
         puts("PASS RAM staging, range, stop, expiry, durable slots, interrupted flash, CRC fallback");
     }
     {
-        float cf[4]={.21f,-.2f,.005f,.07f};
+        float cf[14]={.21f,-.2f,.005f,.07f,0,.002f,.003f,0,.001f,0,0,.001f,.002f,0};
         uint32_t tag=Fit_Tag(cf), old=tune_seq;
         M0_Param.State=moto_Stop; M0_Param.enc_dir=1; M0_Param.calib_ok=1;
-        cmd(0x78,tag);
-        for(int j=0;j<4;j++)cmd(0x79+j,cf[j]);
-        cmd(0x7d,tag^0x3510au);
+        cmd(0xc0,512*1024+200);
+        assert(M0_Param.cog_permille==512 && M0_Param.cog_delay_us==200);
+        M0_Param.State=moto_Start; cmd(0xc0,0);assert(M0_Param.cog_permille==512);
+        M0_Param.State=moto_Stop;cmd(0xc0,1023);assert(M0_Param.cog_delay_us==200);
+        cmd(0xb0,tag);cmd(0xb2,0);cmd(0xbf,tag^0x3510au);
+        assert(fit_error && !g_enc.fit_ready);
+        cmd(0xb0,tag);
+        for(int j=0;j<14;j++)cmd(0xb1+j,cf[j]);
+        cmd(0xbf,tag^0x3510au);
         assert(!fit_error && g_enc.fit_ready && !g_enc.fit_on && !fit_page);
+        assert(g_enc.fit_lut[0]==g_enc.fit_lut[ENC_FIT_N]);
+        assert(!Fit_Valid((float[14]){[12]=0.03f}));
+        for(unsigned page=194;page<=197;page++){
+            uint32_t w[13]={0};w[2]=page; Fit_Status(w);
+            assert(w[3]==30400 && w[11]==tag);
+            assert(!memcmp(w+7,cf+4*(page-194),page==197?8:16));
+        }
+        { uint32_t w[13]={0};Fit_Health(w);assert(w[6]==g_enc.accepted && (w[4]&1));
+          Fit_CogStatus(w);assert(w[11]==512*1024+200); }
         cmd(0x7e,1);assert(g_enc.fit_on);
         M0_Param.State=moto_Start;cmd(0x7e,3);assert(fit_error && g_enc.fit_on);
         M0_Param.State=moto_Stop;
@@ -351,12 +366,19 @@ int main(void)
         cmd(0x7e,3);assert(!g_enc.fit_ready);
         tune_fail=1;cmd(0x7e,4);cmd(0x7f,Fit_Tag(fit_ram)^0x571abcu);assert(fit_error==4);
         tune_fail=0;Fit_Load();assert(g_enc.fit_ready&&!g_enc.fit_on && Fit_Tag(fit_ram)==tag);
-        cmd(0x78,tag);ticks+=2001;cmd(0x79,.1);assert(fit_error==2);
+        cmd(0xb0,tag);ticks+=2001;cmd(0xb1,.1);assert(fit_error==2);
         cmd(0x7e,3);cmd(0x7e,4);cmd(0x7f,Fit_Tag(fit_ram)^0x571abcu);
         Fit_Load();assert(!g_enc.fit_ready&&fit_page==60 && tune_seq==old);
         fit_sim[1].crc^=1;Fit_Load();assert(g_enc.fit_ready&&fit_page==59);
-        assert(!Fit_Valid((float[]){.6f,.6f,0,0}));
+        assert(!Fit_Valid((float[14]){.6f,.6f,0,0}));
         M0_Param.enc_dir=-1;Fit_Load();assert(!g_enc.fit_ready);
+        { FitLegacy r={FIT_MAGIC,10,{.1f,.1f,.01f,.03f},1,1,0,~10u};
+          r.crc=Tune_Crc(&r,32);
+          memset(fit_sim,0xff,sizeof fit_sim);memcpy(fit_sim,&r,sizeof r);
+          M0_Param.enc_dir=1;Fit_Load();
+          assert(fit_seq==10 && fit_ram[3]==.03f && fit_ram[4]==0 && Fit_Match());
+          assert(!g_enc.fit_on && g_enc.fit_ready);
+        }
         cmd(0xa0,23089);assert(!M0_Param.sweep_tick);
         M0_Param.State=moto_Start;M0_Param.Mode=Speed_Mode;M0_Param.spd_en=1;
         M0_Param.vofa_grp=3;M0_Param.spd_target_rpm=400;M0_Param.cur_ang_src=CUR_ANG_ENC;

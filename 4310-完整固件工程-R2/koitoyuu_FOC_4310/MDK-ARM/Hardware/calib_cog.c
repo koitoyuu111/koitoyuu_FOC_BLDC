@@ -1,5 +1,5 @@
 /* ============================================================================
- *  齿槽力矩前馈标定与查表补偿（1024 点机械角 + 有感闭环正反扫描 + 线性插值）
+ *  齿槽力矩前馈标定与查表补偿（1024 点机械角 + 有感闭环正反扫描 + 保形三次插值）
  *
  *  原理：
  *    ① 标定在【有感闭环位置斜坡跟踪】下以恒定低速（COG_SCAN_RPM = 4 rpm）
@@ -124,9 +124,15 @@ uint8_t Cog_TakeSaveFlag(void)
 
 
 /* ============================================================================
- *  运行时查表：21 位机械角 → bin 中心对齐线性插值 → 补偿电流 A
+ *  运行时查表：21 位机械角 → bin 中心对齐保形三次插值 → 补偿电流 A
  *  在 20 kHz 电流环 ISR 中调用，无整表循环。
  * ==========================================================================*/
+/* Monotone Hermite slopes use the shorter secant. Do not amplify quantized peaks. */
+static float Cog_Slope(float a,float b)
+{
+    if (a*b<=0.0f) return 0.0f;
+    return fabsf(a)<fabsf(b)?a:b;
+}
 float Cog_Comp(void)
 {
     int32_t  code;
@@ -147,7 +153,7 @@ float Cog_Comp(void)
 #if COG_COMP_ADVANCE
     /* 相位延迟超前校正：g_enc.rpm 与 g_enc.raw 均为编码器物理方向，直接同号前推 */
     {
-        int32_t adv = (int32_t)(g_enc.rpm * (COG_COMP_DELAY_S * (ENC_RES_F / 60.0f)));
+        int32_t adv = (int32_t)(g_enc.rpm * ((float)M0_Param.cog_delay_us * (ENC_RES_F / 60000000.0f)));
         if (adv >  COG_ADV_MAX) { adv =  COG_ADV_MAX; }
         if (adv < -COG_ADV_MAX) { adv = -COG_ADV_MAX; }
         code += adv;
@@ -160,12 +166,16 @@ float Cog_Comp(void)
     idx1  = (uint16_t)((idx0 + 1u) & (COG_N - 1u));
     frac  = (float)(ucode & COG_BIN_MASK) * (1.0f / (float)COG_BIN);
 
-    v_interp  = (float)g_cog.tab[idx0]
-              + frac * (float)((int32_t)g_cog.tab[idx1] - (int32_t)g_cog.tab[idx0]);
+    {
+        float a=g_cog.tab[idx0], b=g_cog.tab[idx1], d=b-a;
+        float m0=Cog_Slope(a-g_cog.tab[(idx0+COG_N-1u)&(COG_N-1u)],d);
+        float m1=Cog_Slope(d,g_cog.tab[(idx1+1u)&(COG_N-1u)]-b);
+        v_interp=a+frac*(m0+frac*(3*d-2*m0-m1+frac*(m0+m1-2*d)));
+    }
     g_cog_idx = idx0;
     g_cog_raw = g_cog.tab[idx0];
 
-    comp = v_interp * g_cog.lsb_a;
+    comp = v_interp * g_cog.lsb_a * ((float)M0_Param.cog_permille*0.001f);
 
     return comp;
 }
@@ -625,7 +635,7 @@ void Cog_AutoPoll(void)
     /* ---- 6. 算表（正反相加去摩擦 → 缺 bin 圆周插值 → 去均值 → 轻度平滑 → 量化）---- */
     case COG_ST_CALC:
     {
-        float    mean = 0.0f;
+        float    mean = 0.0f, friction = 0.0f;
         float    peak = 0.0f;
         float    lsb;
         uint16_t i;
@@ -638,6 +648,7 @@ void Cog_AutoPoll(void)
             {
                 float mf = (float)g_mean_f[i] * COG_MEAN_LSB_A;
                 float mr = g_acc[i] / (float)g_cnt[i];
+                friction += 0.5f * (mf - mr); /* odd component is diagnostic only */
                 g_acc[i] = 0.5f * (mf + mr);
                 Cog_BitSet(g_has_f, i);         /* 复用位图标记"正反均有效" */
             }
@@ -740,6 +751,8 @@ void Cog_AutoPoll(void)
             g_cog.tab[i] = (int8_t)r;
         }
         g_cog.sum = Cog_CheckSum(&g_cog);
+        M0_Param.cog_friction_ua = (int32_t)(friction * (1e6f/(float)(COG_N-nbad)));
+        M0_Param.cog_friction_valid = 1;
 
         /* 先停机再置存盘标志，Flash 层负责等待停机确认。 */
         Cog_CleanupAndStop();

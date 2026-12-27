@@ -331,9 +331,9 @@ static void Fit_ResetHistory(void)
 static void Fit_Update(void)
 {
     uint32_t code = g_enc.fit_dir < 0 ? ((0u - g_enc.raw) & (ENC_RES-1u)) : g_enc.raw;
-    uint32_t j = code >> 13;
+    uint32_t j = code >> 11;
     float a = (float)g_enc.fit_lut[j];
-    float e = (a + ((float)g_enc.fit_lut[j+1]-a)*(float)(code & 8191u)/8192.0f)*1.0e-6f;
+    float e = (a + ((float)g_enc.fit_lut[j+1]-a)*(float)(code & 2047u)/2048.0f)*1.0e-6f;
     float *h = g_enc.fit_history;
     float x,y;
     uint8_t k = s_th_idx;
@@ -397,6 +397,7 @@ void Enc_Update(void)
 
     if (got != 0u)
     {
+        g_enc.accepted++;
         g_enc.missed = 0u;
         s_d_last = d;
         if (s_valid_ticks < ENC_VALID_TICKS) { s_valid_ticks++; }
