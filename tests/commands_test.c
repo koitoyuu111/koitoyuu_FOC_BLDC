@@ -68,6 +68,7 @@ void Moto_Calib_Restart(void) { Moto_Set_State(moto_Calib); }
 void Moto_Identify_Abort(void) {}
 void Moto_Identify_Start(void) { Moto_Set_Mode(Identify_Mode); Moto_Set_State(moto_Start); }
 uint8_t Moto_SL_Engage(void) { engagements++; return 1; }
+void Moto_SL_Reset(void) {}
 void SMO_Reset(void) {}
 void Cog_Abort(void) {}
 void Cog_StartAuto(uint8_t spin) {}
@@ -157,6 +158,13 @@ int main(void)
     assert(saves == 1);
     cmd(0x66, 0); cmd(0x01, 0);
     M0_Param.cur_ang_src = CUR_ANG_SMO;
+    M0_Param.smo_en = 1;
+    cmd(CMD_SMO_EN, 0); cmd(CMD_SMO_ZERO, 0);
+    assert(M0_Param.smo_en && !M0_Param.smo_cal_on);
+    cmd(CMD_IF_RPM, -210);
+    assert(M0_Param.if_target_rpm == -210 && M0_Param.spd_target_rpm == -210);
+    cmd(CMD_OL_RPM, 0);
+    assert(!M0_Param.if_target_rpm && !M0_Param.spd_target_rpm && !mask_state);
     cmd(0x02, 0);
     assert(Moto_ConfirmStopped() && M0_Param.cur_ang_src == CUR_ANG_OL);
     cmd(0x07, 0);

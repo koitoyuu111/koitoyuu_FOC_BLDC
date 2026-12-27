@@ -1,327 +1,260 @@
 /*============================================================================
- * 文件    moto_sl.c    无感速度控制与角度源切换
- * 入口    Moto_SL_Speed_Loop()
- * 切入前用 I/F 强拖，切入后以 SMO 角度和估速闭环运行。
- * 阈值和窗口由 Moto.h 中的 SL 系列常量控制。
+ * 文件    moto_sl.c    I/F 强拖与 SMO 无感速度闭环
+ * 入口    Moto_SL_Speed_Loop()，IF_Mode 和 SL_Speed_Mode 每个 ADC 周期共用一次
+ * 单位    转速为机械 rpm，角度为电角 rad，反电势为 V，电流为 A。
  *
  * 函数索引
- *   Moto_SL_Speed_Loop()             执行自动切换、失锁监测和无感速度控制
- *   Moto_SL_Engage()                 检查启用条件并把角度源切到 SMO
- *   Moto_SL_Disengage()              从观测角切回开环积分角
- *   Moto_SL_AutoSwitch()             按转速、反电势和窗口满足率决定切入或退出
+ *   Sl_ClearWindow()                 清除当前方向的判定样本
+ *   Moto_SL_Reset()                  清理本次运行的交接状态
+ *   Sl_CanEngage()                   检查手动、自动切入的公共条件
+ *   Moto_SL_Engage()                 保持换相角与电流 PI，交接给速度环
+ *   Sl_ReturnToIF()                  正常降速时按观测角与速度续接强拖
+ *   Sl_WindowReady()                 统计一个完整确认窗口
+ *   Sl_LossReason()                  识别反电势不足、测速偏差和频繁重捕获
+ *   Sl_RunSpeedPI()                  按速度环周期更新给定和 PI
+ *   Moto_SL_Speed_Loop()             每拍选择一条控制路径或保护停机
  ============================================================================*/
-
 #include "Moto_Task.h"
-#include "Calib.h"
 #include "SMO.h"
 #include "vofa.h"
 #include <math.h>
 
+static uint16_t s_window_ticks;
+static uint16_t s_valid_ticks;
+static uint16_t s_loss_ticks;
+static float    s_speed_error_rpm;
+float g_sl_auto_dbg = -1.0f;     /* 组 5 CH11，当前方向窗口满足率，−1 表示未统计。 */
+
+/***********************************************************
+ * 函数名  Sl_ClearWindow()
+ * @brief  丢弃上一次采样窗口，禁止切入和退出共用历史
+ ***********************************************************/
+static void Sl_ClearWindow(void)
+{
+    s_window_ticks = 0u;
+    s_valid_ticks = 0u;
+    g_sl_auto_dbg = -1.0f;
+}
+
+/***********************************************************
+ * 函数名  Moto_SL_Reset()
+ * @brief  清理无感交接状态和速度环历史
+ * @note   停机、切入和正常退回时调用。保留指令和电流 PI，由调用处决定去向。
+ ***********************************************************/
+void Moto_SL_Reset(void)
+{
+    Sl_ClearWindow();
+    s_loss_ticks = 0u;
+    s_speed_error_rpm = 0.0f;
+    g_sl_align_off = 0.0f;
+    g_sl_spd_ref = 0.0f;
+    g_sl_settle = 0u;
+    g_spd_div = 0u;
+    M0_Param.spd_integ = 0.0f;
+}
+
+/***********************************************************
+ * 函数名  Sl_CanEngage()
+ * @brief  检查 I/F 运行阶段、观测有效性和转向
+ * @return 强拖角速度、目标与观测同向且均已脱离低速区时返回 1。
+ * @note   手动切入也不能跳过对齐、反转限制和重捕获检查。
+ ***********************************************************/
+static uint8_t Sl_CanEngage(void)
+{
+    const float rpm = SMO.n_rpm;
+    const float target_rpm = M0_Param.if_target_rpm;
+    const float open_rad_s = M0_Param.ol_w;
+    const float min_rad_s = SL_CLOSE_N_MIN * (_2PI / 60.0f) * M0_Param.Pole;
+
+    return (uint8_t)(M0_Param.State == moto_Start &&
+        (M0_Param.Mode == IF_Mode || M0_Param.Mode == SL_Speed_Mode) &&
+        M0_Param.cur_ang_src == CUR_ANG_OL && M0_Param.ol_stage != OL_ALIGN &&
+        M0_Param.smo_en && !M0_Param.smo_cal_on &&
+        isfinite(rpm) && isfinite(target_rpm) && isfinite(open_rad_s) &&
+        isfinite(SMO.E_mag) && isfinite(SMO.theta_e) && isfinite(SMO.omega_e) &&
+        isfinite(M0_Param.wt) && isfinite(M0_Param.smo_zero_off) &&
+        isfinite(M0_Param.Iq) && isfinite(M0_Param.spd_iq_max) && M0_Param.spd_iq_max > 0.0f &&
+        fabsf(rpm) > SL_CLOSE_N_MIN && fabsf(target_rpm) > SL_CLOSE_N_MIN &&
+        min_rad_s > 0.0f && fabsf(open_rad_s) > min_rad_s &&
+        (SL_REV_ENGAGE_EN || rpm > 0.0f) &&
+        ((rpm > 0.0f) == (target_rpm > 0.0f)) && ((rpm > 0.0f) == (open_rad_s > 0.0f)) &&
+        SMO.E_mag > SL_CLOSE_E_MIN && SMO.reacq_cnt < SL_LOST_REACQ &&
+        SMO.lock_quality >= 0.0f && SMO.lock_quality < SMO_REACQ_SIN_TH);
+}
+
 /***********************************************************
  * 函数名  Moto_SL_Engage()
- * @brief  检查启用条件并把角度源切到 SMO
- * @return 切入成功返回 1，运行、观测器、转速或反电势条件不符时返回 0。
- * @note   用当前角建立对齐差，以受限的交接电流初始化速度积分。
+ * @brief  在同一次使能内完成 I/F 到 SMO 的交接
+ * @return 成功返回 1。拒绝时不改变角度源、目标和积分。
+ * @note   ADC 中断或 0x67 命令临界区调用。通用切模式流程会停机并清电流环，
+ *         此处仅改变外环和角度源。首拍扣除对齐差，后续由电流环逐步释放。
  ***********************************************************/
 uint8_t Moto_SL_Engage(void)
 {
-    /* ① 四条件：当前已使能运行、观测器在跑、转速够、反电势够
-     *    （防止在 moto_Stop 失能态下误发 0x67 绕过 0x01 启动电机） */
-    if ((M0_Param.State != moto_Start) ||
-        (M0_Param.smo_en == 0u) ||
-        (fabsf(SMO.n_rpm) <= SL_CLOSE_N_MIN) ||
-        (SMO.E_mag <= SL_CLOSE_E_MIN))
-    {
-        return 0u;
-    }
+    float limit_a;
+    float hold_a;
+    if (!Sl_CanEngage() || Vofa_ProtoStopPending()) { return 0u; }
 
-    /* 切入阈值使用速度绝对值，正反转共用判据。 */
-
-    /* ② 先进模式。⚠ Moto_Set_Mode 会把 cur_ang_src 覆盖成 OL，
-     * 所以必须在改角度源【之前】调。 */
-    if (M0_Param.Mode != SL_Speed_Mode)
-    {
-        Moto_Current_Reset();
-        Moto_Set_Mode(SL_Speed_Mode);
-    }
-
-    /* ③ 相位对齐：用【旧的 wt】算角差，让切换第一拍 th ≡ 旧 wt */
-    {
-        float e0 = SMO.theta_e - M0_Param.smo_zero_off - M0_Param.wt;
-        e0 = foc_wrap_pi(e0);
-        g_sl_align_off = e0;
-    }
-
-    /* ④ 切角度源（必须在 Set_Mode 之后） */
+    limit_a = M0_Param.spd_iq_max;
+    if (limit_a > SL_IQ_HOLD_MAX_A) { limit_a = SL_IQ_HOLD_MAX_A; }
+    hold_a = _myClamp(M0_Param.Iq, -limit_a, limit_a);
+    Moto_SL_Reset();
+    g_sl_align_off = foc_wrap_pi(SMO.theta_e - M0_Param.smo_zero_off - M0_Param.wt);
+    g_sl_spd_ref = SMO.n_rpm;
+    g_sl_settle = SL_SETTLE_N;
+    M0_Param.spd_target_rpm = M0_Param.if_target_rpm;
+    M0_Param.spd_integ = hold_a;
+    M0_Param.Id_tgt = 0.0f;
+    M0_Param.Iq_tgt = hold_a;
+    M0_Param.Mode = SL_Speed_Mode;
     M0_Param.cur_ang_src = CUR_ANG_SMO;
-
-    /* ⑤ 当 I/F 目标幅值大于 10 rpm 时沿用该目标，否则使用观测速度。 */
-    M0_Param.spd_target_rpm =
-        (fabsf(M0_Param.if_target_rpm) > 10.0f)
-            ? M0_Param.if_target_rpm
-            : SMO.n_rpm;
-
-    /* ⑥ 以限幅后的估计转速初始化参考。 */
-    {
-        float n0 = SMO.n_rpm;
-        if (!(n0 == n0))   { n0 = 0.0f; }             /* NaN */
-        if (n0 >  1000.0f) { n0 =  1000.0f; }
-        if (n0 < -1000.0f) { n0 = -1000.0f; }
-        g_sl_spd_ref = n0;
-    }
-
-    /* ⑦ 将实测 Iq 限制在 ±SL_IQ_HOLD_MAX_A 内，用于初始化速度积分和 Iq 目标。 */
-    {
-        float iq_hold = M0_Param.Iq;
-        if (iq_hold >  SL_IQ_HOLD_MAX_A) { iq_hold =  SL_IQ_HOLD_MAX_A; }
-        if (iq_hold < -SL_IQ_HOLD_MAX_A) { iq_hold = -SL_IQ_HOLD_MAX_A; }
-        M0_Param.spd_integ = iq_hold;
-        M0_Param.Iq_tgt    = iq_hold;
-    }
-
-    /* ⑧ 静默期 + 启动 */
-    g_sl_settle      = 4000u;
-    Moto_Set_State(moto_Start);
-    VOFA_CalibResult = 30u;             /* 30 = 无感闭环已切入 */
+    VOFA_CalibResult = 30u;
     return 1u;
 }
 
 /***********************************************************
- * 函数名  Moto_SL_Disengage()
- * @brief  从观测角切回开环积分角
- * 输出    用观测角和速度初始化开环状态，清除无感给定和积分。
- * @note   与失锁保护分支不同，此处尝试保留 I/F 目标。
+ * 函数名  Sl_ReturnToIF()
+ * @brief  正常降速时由最近一次实际换相角继续积分
+ * 输出    保留用户的有符号目标，包括零速。跳过静止对齐，不重复推进角度。
  ***********************************************************/
-void Moto_SL_Disengage(void)
+static void Sl_ReturnToIF(void)
 {
-    if (fabsf(M0_Param.if_target_rpm) < 10.0f)
-    {
-        float n = SMO.n_rpm;
-        if (!(n == n))            { n = 0.0f; }        /* NaN */
-        if (n >  1000.0f)         { n =  1000.0f; }
-        if (n < -1000.0f)         { n = -1000.0f; }
-        M0_Param.if_target_rpm = n;
-    }
-
-    /* 将观测角和速度交还开环，避免从静止对齐重新开始。 */
-    {
-        float th = SMO.theta_e - M0_Param.smo_zero_off - g_sl_align_off;
-        float n  = SMO.n_rpm;
-
-        if (!(th == th)) { th = 0.0f; }                 /* NaN */
-        th = foc_wrap_2pi(th);
-        M0_Param.ol_theta = th;
-
-        if (!(n == n))    { n = 0.0f; }
-        if (n >  1000.0f) { n =  1000.0f; }
-        if (n < -1000.0f) { n = -1000.0f; }
-        M0_Param.ol_w = n * (_2PI * M0_Param.Pole / 60.0f);
-
-        M0_Param.ol_stage = OL_RUN;                     /* 跳过 ALIGN */
-    }
-
-    M0_Param.cur_ang_src    = CUR_ANG_OL;
-    M0_Param.spd_target_rpm = 0.0f;     /* 速度环目标清零，等下次切入再设 */
-    M0_Param.spd_integ      = 0.0f;
-
-    g_sl_align_off = 0.0f;
-    g_sl_settle    = 0u;
-    g_sl_spd_ref   = 0.0f;
-
-    VOFA_CalibResult = 39u;             /* 39 = 自动切回 I/F（36 已被"失锁退回"占用：32+4）*/
+    M0_Param.ol_theta = M0_Param.wt;
+    M0_Param.ol_w = SMO.n_rpm * (_2PI / 60.0f) * M0_Param.Pole;
+    M0_Param.ol_stage = OL_RUN;
+    M0_Param.cur_ang_src = CUR_ANG_OL;
+    M0_Param.spd_target_rpm = 0.0f;
+    Moto_SL_Reset();
+    VOFA_CalibResult = 39u;
 }
 
-
-/* 自动切换判断：20 kHz 每拍调，带滞环和确认拍数 */
-/* 组 5 的 CH11 为当前窗口满足率（0～100%），禁用或模式不匹配时为 −1。 */
-float g_sl_auto_dbg = 0.0f;
-
 /***********************************************************
- * 函数名  Moto_SL_AutoSwitch()
- * @brief  按转速、反电势和窗口满足率决定切入或退出
- * @return 本次完成切换返回 1，否则返回 0。
- * @note   升速与降速使用不同的阈值和窗口，g_sl_auto_dbg 输出判定进度。
+ * 函数名  Sl_WindowReady()
+ * @brief  每个 ADC 周期累计一个样本，满窗后按整数比例比较
+ * @param  closing 为 1 统计升速切入，为 0 统计降速退出。valid 表示本拍达标。
+ * @return 整窗达标且当前拍仍满足条件时返回 1。
  ***********************************************************/
-uint8_t Moto_SL_AutoSwitch(void)
+static uint8_t Sl_WindowReady(uint8_t closing, uint8_t valid)
 {
-    /* 分别统计窗口总拍数和满足条件的拍数，每个窗口结束后清零。 */
-    static uint16_t s_win_tot = 0u;     /* 当前窗口已统计的拍数 */
-    static uint16_t s_win_ok  = 0u;     /* 其中判据满足的拍数   */
+    const uint16_t ticks = closing ? SL_AUTO_UP_N : SL_AUTO_DN_N;
+    const uint16_t pct = closing ? SL_AUTO_UP_PCT : SL_AUTO_DN_PCT;
+    uint8_t ready;
 
-    if ((M0_Param.sl_auto_en == 0u) ||
-        ((M0_Param.Mode != SL_Speed_Mode) && (M0_Param.Mode != IF_Mode)))
+    if (!M0_Param.sl_auto_en || !M0_Param.smo_en || M0_Param.ol_stage == OL_ALIGN)
     {
-        s_win_tot = 0u;
-        s_win_ok  = 0u;
-        g_sl_auto_dbg = -1.0f;
+        Sl_ClearWindow();
         return 0u;
     }
+    ++s_window_ticks;
+    if (valid) { ++s_valid_ticks; }
+    g_sl_auto_dbg = 100.0f * (float)s_valid_ticks / (float)s_window_ticks;
+    if (s_window_ticks < ticks) { return 0u; }
 
-    const float n_abs = fabsf(SMO.n_rpm);
+    ready = (uint8_t)(valid && 100u * (uint32_t)s_valid_ticks >= (uint32_t)ticks * pct);
+    s_window_ticks = 0u;
+    s_valid_ticks = 0u;
+    return ready;
+}
 
-    if (M0_Param.cur_ang_src == CUR_ANG_OL)
+/***********************************************************
+ * 函数名  Sl_LossReason()
+ * @brief  合并本拍失锁条件，供降速交接和连续失锁保护共用
+ * @return 位 0 反电势低，位 1 编码器测速差过大，位 2 重捕获频繁。
+ * @note   交接初期只暂缓可选编码器比对，低反电势和重捕获仍参与保护。
+ ***********************************************************/
+static uint8_t Sl_LossReason(void)
+{
+    uint8_t reason = 0u;
+    if (SMO.E_mag < SL_LOST_E_V) { reason |= 1u; }
+    if (SMO.reacq_cnt >= SL_LOST_REACQ) { reason |= 4u; }
+    if (g_sl_settle > 0u) { --g_sl_settle; }
+    if (SL_ENC_XCHECK_EN && g_enc.en && Enc_IsHealthy())
     {
-        /* 升速窗口同时检查转速幅值和反电势幅值，按 SL_AUTO_UP_PCT 判定。 */
-        s_win_tot++;
-        if ((n_abs >= SL_AUTO_UP_RPM) && (SMO.E_mag >= SL_AUTO_UP_E))
-        {
-            s_win_ok++;
-        }
-
-        /* 当前窗口中满足条件的拍数占比。 */
-        g_sl_auto_dbg = (s_win_tot > 0u)
-                            ? (100.0f * (float)s_win_ok / (float)s_win_tot)
-                            : 0.0f;
-
-        if (s_win_tot >= SL_AUTO_UP_N)
-        {
-            uint8_t engaged = 0u;
-            if (s_win_ok >= (uint16_t)((uint32_t)SL_AUTO_UP_N * SL_AUTO_UP_PCT / 100u))
-            {
-                engaged = Moto_SL_Engage();
-            }
-            s_win_tot = 0u;
-            s_win_ok  = 0u;
-            return engaged;
-        }
+        const float error_rpm = SMO.n_rpm - g_enc.rpm * M0_Param.enc_dir;
+        s_speed_error_rpm += SL_DN_LPF_K * (error_rpm - s_speed_error_rpm);
+        if (!g_sl_settle && fabsf(s_speed_error_rpm) > SL_LOST_DN_RPM) { reason |= 2u; }
     }
-    else if (M0_Param.cur_ang_src == CUR_ANG_SMO)
+    else
     {
-        /* 降速窗口按低速样本占比决定是否交还 I/F。 */
-        s_win_tot++;
-        if (n_abs <= SL_AUTO_DN_RPM)
-        {
-            s_win_ok++;
-        }
-
-        g_sl_auto_dbg = (s_win_tot > 0u)
-                            ? (100.0f * (float)s_win_ok / (float)s_win_tot)
-                            : 0.0f;
-
-        if (s_win_tot >= SL_AUTO_DN_N)
-        {
-            uint8_t dis = 0u;
-            if (s_win_ok >= (uint16_t)((uint32_t)SL_AUTO_DN_N * SL_AUTO_DN_PCT / 100u))
-            {
-                Moto_SL_Disengage();
-                dis = 1u;
-            }
-            s_win_tot = 0u;
-            s_win_ok  = 0u;
-            return dis;
-        }
+        s_speed_error_rpm = 0.0f;
     }
-    return 0u;
+    return reason;
+}
+
+/***********************************************************
+ * 函数名  Sl_RunSpeedPI()
+ * @brief  按速度分频更新给定，非分频拍只运行电流环
+ * @note   Moto_Speed_PI() 内部已调用一次电流环。给定斜率单位为机械 rpm/s。
+ ***********************************************************/
+static void Sl_RunSpeedPI(void)
+{
+    const float target_rpm = M0_Param.spd_target_rpm;
+    if (++g_spd_div < SPD_LOOP_DIV)
+    {
+        Moto_Current_Loop();
+        return;
+    }
+    g_spd_div = 0u;
+#if IF_RAMP_BYPASS_SL
+    g_sl_spd_ref = target_rpm;
+#else
+    {
+        const float step_rpm = SL_SPD_SLEW_RPM_S * M0_Param.Ts * (float)SPD_LOOP_DIV;
+        g_sl_spd_ref += _myClamp(target_rpm - g_sl_spd_ref, -step_rpm, step_rpm);
+    }
+#endif
+    Moto_Speed_PI(g_sl_spd_ref);
 }
 
 /***********************************************************
  * 函数名  Moto_SL_Speed_Loop()
- * @brief  执行自动切换、失锁监测和无感速度控制
- * 输出    未进入 SMO 时走 I/F，进入后按分频调用速度 PI。
- * @note   失锁持续达到 SL_LOST_N 时撤销速度目标并返回开环角路径。
+ * @brief  每拍先检查当前角度源，再执行一次 I/F、电流或速度控制
+ * 输出    正常降速可续接强拖。观测异常停机，须重新使能，禁止自动施加强拖电流。
  ***********************************************************/
 void Moto_SL_Speed_Loop(void)
 {
-    Moto_SL_AutoSwitch();
-
-    /*分两段，由角度源决定走哪段：
-     * cur_ang_src == CUR_ANG_OL  → 第一阶段：I/F 强拖（Iq 固定、角度开环）
-     * cur_ang_src == CUR_ANG_SMO → 第二阶段：观测角闭环（速度 PI + 电流环）
-     * 0x67 负责从前者切到后者；下面检测到失锁会自动退回前者。 */
-    if (M0_Param.cur_ang_src == CUR_ANG_SMO)
+    uint8_t reason;
+    if (M0_Param.cur_ang_src == CUR_ANG_OL)
     {
-        static uint16_t s_lost_cnt = 0u;
-        static float    s_dn_f     = 0.0f;   /* 转速差的低通值 */
-        uint8_t lost = 0u;
-        uint8_t why  = 0u;                   /* 失锁原因位掩码，可同时置位。 */
-
-        /* 每拍汇总失锁条件，任一条件持续成立时累计计数。 */
-        if (SMO.E_mag < SL_LOST_E_V) { why |= 1u; }
-
-        /* 频繁重捕获也视为失锁迹象。 */
-        if (SMO.reacq_cnt >= SL_LOST_REACQ) { why |= 4u; }
-
-        /* 仅编译时打开 SL_ENC_XCHECK_EN 且编码器可用时，检查滤波转速差。 */
-        if ((SL_ENC_XCHECK_EN != 0) && (g_enc.en != 0u))
-        {
-            float dn = SMO.n_rpm - (g_enc.rpm * M0_Param.enc_dir);
-            s_dn_f += SL_DN_LPF_K * (dn - s_dn_f);
-            if (fabsf(s_dn_f) > SL_LOST_DN_RPM) { why |= 2u; }
-        }
-        else
-        {
-            s_dn_f = 0.0f;
-        }
-
-        lost = (why != 0u) ? 1u : 0u;
-
-        /* 静默期暂缓失锁判定，让速度反馈换源后的瞬态衰减。 */
-        if (g_sl_settle > 0u)
-        {
-            g_sl_settle--;
-            s_lost_cnt = 0u;
-            lost = 0u;
-        }
-
-        if (lost)
-        {
-            if (s_lost_cnt < 0xFFFFu) { s_lost_cnt++; }
-            if (s_lost_cnt >= SL_LOST_N)
-            {
-                /* 退回开环角。⚠ 不调 Moto_OpenLoop_Reset()：那会重新走 ALIGN */
-                s_lost_cnt              = 0u;
-                s_dn_f                  = 0.0f;
-                g_sl_settle             = 0u;
-                g_sl_align_off          = 0.0f;     /* 退回就别留着对齐量了 */
-                M0_Param.cur_ang_src    = CUR_ANG_OL;
-                M0_Param.if_target_rpm  = 0.0f;
-                M0_Param.spd_target_rpm = 0.0f;
-                M0_Param.spd_integ      = 0.0f;
-                M0_Param.Iq_tgt         = 0.0f;
-                /* 结果码为 32 加原因位掩码。位 0 表示反电势低，位 1 表示转速差超限，位 2 表示重捕获次数超限。 */
-                VOFA_CalibResult        = 32u + (uint16_t)why;
-                Moto_IF_Loop();
-                return;
-            }
-        }
-        else
-        {
-            s_lost_cnt = 0u;
-        }
-
-        /* 按速度环分频执行 PI，使积分周期与 Ts_spd 一致。 */
-        if (++g_spd_div < SPD_LOOP_DIV)
+        const uint8_t valid = (uint8_t)(fabsf(SMO.n_rpm) >= SL_AUTO_UP_RPM &&
+            SMO.E_mag >= SL_AUTO_UP_E && Sl_CanEngage());
+        if (Sl_WindowReady(1u, valid) && Moto_SL_Engage())
         {
             Moto_Current_Loop();
             return;
         }
-        g_spd_div = 0u;
+        Moto_IF_Loop();
+        return;
+    }
 
-        /* IF_RAMP_BYPASS_SL 非零时直通目标，否则每拍最多变化 SL_SPD_SLEW_RPM_S × Ts_spd。 */
-#if (IF_RAMP_BYPASS_SL != 0u)
-        g_sl_spd_ref = M0_Param.spd_target_rpm;
-#else
+    if (M0_Param.cur_ang_src != CUR_ANG_SMO || !M0_Param.smo_en ||
+        !isfinite(SMO.E_mag) || !isfinite(SMO.n_rpm) || !isfinite(SMO.omega_e) ||
+        !isfinite(SMO.theta_e) || !isfinite(M0_Param.spd_target_rpm))
+    {
+        Moto_StopInvalidFeedback();
+        return;
+    }
+
+    reason = Sl_LossReason();
+    if (reason)
+    {
+        if (++s_loss_ticks >= SL_LOST_N)
         {
-            const float Ts_spd = M0_Param.Ts * (float)SPD_LOOP_DIV;   /* 100 µs */
-            const float step   = SL_SPD_SLEW_RPM_S * Ts_spd;
-
-            if (g_sl_spd_ref < M0_Param.spd_target_rpm)
-            {
-                g_sl_spd_ref += step;
-                if (g_sl_spd_ref > M0_Param.spd_target_rpm) { g_sl_spd_ref = M0_Param.spd_target_rpm; }
-            }
-            else if (g_sl_spd_ref > M0_Param.spd_target_rpm)
-            {
-                g_sl_spd_ref -= step;
-                if (g_sl_spd_ref < M0_Param.spd_target_rpm) { g_sl_spd_ref = M0_Param.spd_target_rpm; }
-            }
+            VOFA_CalibResult = (uint8_t)(32u + reason);
+            Moto_StopInvalidFeedback();
+            return;
         }
-#endif
-
-        Moto_Speed_PI(g_sl_spd_ref);
     }
     else
     {
-        Moto_IF_Loop();      /* 第一阶段：与 I/F 强拖完全一致 */
+        s_loss_ticks = 0u;
     }
+
+    if (Sl_WindowReady(0u, (uint8_t)(!reason && fabsf(SMO.n_rpm) <= SL_AUTO_DN_RPM)))
+    {
+        Sl_ReturnToIF();
+        Moto_IF_Loop();
+        return;
+    }
+    Sl_RunSpeedPI();
 }

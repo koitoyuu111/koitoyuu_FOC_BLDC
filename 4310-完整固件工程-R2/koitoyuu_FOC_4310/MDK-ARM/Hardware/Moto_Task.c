@@ -22,10 +22,10 @@ struct Moto_Param M0_Param;
  * 免得影响 Flash 里 Calib_Data 的字段偏移。 */
 uint8_t g_enc_dir_lock = 0u;
 
-/* 无感切入的相位对齐量（rad，电角）：0x67 写，电流环的 SMO 分支每拍读并衰减 */
+/* 无感切入的相位对齐量（rad，电角）：手动或自动切入时写，电流环的 SMO 分支每拍读并衰减 */
 float g_sl_align_off = 0.0f;
 
-/* 0x67 切换后的静默期计数（拍） */
+/* 切入后可选编码器交叉检查的等待拍数 */
 uint16_t g_sl_settle = 0u;
 
 /* 无感速度环的目标斜坡当前值（rpm） */
@@ -108,7 +108,7 @@ void Moto_Handler(void)
                 case Speed_Mode:    Moto_Speed_Loop();     break;
                 case Position_Mode: Moto_Position_Loop();  break;
                 case MIT_Mode:      Moto_Mit_Loop();       break;
-                case IF_Mode:       Moto_IF_Loop();        break;
+                case IF_Mode:       /* 强拖与无感共用切换判据，每拍只统计一次。 */
                 case SL_Speed_Mode: Moto_SL_Speed_Loop();  break;
                 case Identify_Mode: Moto_Identify_Step();  break;
                 default:            Moto_Set_State(moto_Stop); break;

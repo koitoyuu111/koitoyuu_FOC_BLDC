@@ -18,7 +18,7 @@ def main():
     # Extract the real scheduler, stop path and sine LUT without linking HAL startup.
     lut = motor.index("static const float s_sin_tab")
     functions = [motor[lut:motor.index("};", lut) + 2]]
-    for name in ("ADC1_2_IRQHandler", "Moto_Set_State"):
+    for name in ("ADC1_2_IRQHandler", "Moto_Set_State", "Moto_Set_Mode"):
         start = motor.index("void " + name + "(")
         functions.append(motor[start:motor.index("\n}", start) + 2])
     for name in ("_my_sinf", "_my_cosf"):

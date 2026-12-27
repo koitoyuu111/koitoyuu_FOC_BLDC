@@ -33,6 +33,7 @@ static float   s_e_beta_p  = 0.0f;
 static float   s_cross_f   = 0.0f;
 
 static uint16_t s_stop_cnt = 0u;
+static uint16_t s_reacq_div = 0u;    /* 重捕获计数的衰减分频 */
 
 /* 缓存电流模型离散系数 F = exp(−Rs·Ts/Ls)、G = (1−F)/Rs。
  * 初始化、更新电机参数或采样周期变化时重算，常规采样拍复用缓存。 */
@@ -44,7 +45,11 @@ static float    s_smo_phi_eff = SMO_BOUNDARY_A;
 #define SMO_INV_2PI             (0.15915494309f)
 #define SMO_INV_WC_RAD          (1.0f / SMO_WC_RAD)
 
-/* 函数名  smo_update_discrete()    功能  更新电流模型离散系数 */
+/***********************************************************
+ * 函数名  smo_update_discrete()
+ * @brief  由相电阻、电感和采样周期计算离散系数及滑模边界层下限
+ * @param  Ts 为电流采样周期，单位 s。仅参数或采样周期变化时重算。
+ ***********************************************************/
 static void smo_update_discrete(float Ts)
 {
     float x, F, G, phi_min;
@@ -69,9 +74,11 @@ static void smo_update_discrete(float Ts)
  * 文件内小工具
  *============================================================================*/
 
-/* 饱和函数：|x| ≤ 1 线性，外面截断。
- * 代替书里的 sgn()：切换项变连续，抖振从"ks 那么大的方波"降到"小纹波" */
-/* 函数名  smo_sat()    功能  限制滑模校正幅度 */
+/***********************************************************
+ * 函数名  smo_sat()
+ * @brief  将归一化电流误差限制到滑模边界层
+ * @return 边界层内线性输出，边界层外饱和到 ±1。
+ ***********************************************************/
 static float smo_sat(float x)
 {
     if (x >  1.0f) return  1.0f;
@@ -79,8 +86,11 @@ static float smo_sat(float x)
     return x;
 }
 
-/* 角度归一化到 [0, 2π) —— 无 fmodf 快速实现（省 ~150 周期/次） */
-/* 函数名  smo_wrap()    功能  将相位折回单个电周期 */
+/***********************************************************
+ * 函数名  smo_wrap()
+ * @brief  将电角度折回 [0, 2π)
+ * @param  th 为电角度，单位 rad。非数值和异常大输入返回零。
+ ***********************************************************/
 static float smo_wrap(float th)
 {
     int32_t k;
@@ -104,8 +114,12 @@ static float smo_wrap(float th)
     return th;
 }
 
-/* 快速 atan(x) 有理近似：|x|<=0.25 时误差 <0.0006°，替代 20kHz 内的 atan2f */
-/* 函数名  smo_fast_atan()    功能  近似计算相位补偿用的反正切 */
+/***********************************************************
+ * 函数名  smo_fast_atan()
+ * @brief  近似计算低通滤波造成的相位滞后
+ * @param  x 为带符号电角速度与滤波截止角频率的比值。
+ * @return 需要补偿的电角度，单位 rad。
+ ***********************************************************/
 static inline float smo_fast_atan(float x)
 {
     return x / (1.0f + 0.28125f * x * x);
@@ -115,42 +129,29 @@ static inline float smo_fast_atan(float x)
 /*==============================================================================
  * 初始化（上电调一次）
  *============================================================================*/
-/* 函数名  SMO_Init()    功能  初始化电机模型和观测状态 */
+/***********************************************************
+ * 函数名  SMO_Init()
+ * @brief  装入电机模型默认值，清零角度及观测历史
+ ***********************************************************/
 void SMO_Init(void)
 {
-    SMO.Rs   = SMO_RS_DEF;
-    SMO.Ls   = SMO_LS_DEF;
+    SMO.Rs = SMO_RS_DEF;
+    SMO.Ls = SMO_LS_DEF;
     SMO.Flux = SMO_FLUX_DEF;
-
-    SMO.theta_e     = 0.0f;
-    SMO.omega_e     = 0.0f;
-    SMO.n_rpm       = 0.0f;
-
-    SMO.i_alpha_hat = 0.0f;
-    SMO.i_beta_hat  = 0.0f;
-    SMO.s_alpha     = 0.0f;
-    SMO.s_beta      = 0.0f;
-    SMO.E_alpha_raw = 0.0f;
-    SMO.E_beta_raw  = 0.0f;
-    SMO.E_alpha     = 0.0f;
-    SMO.E_beta      = 0.0f;
-    SMO.E_mag       = 0.0f;
-    SMO.dir         = 1.0f;
-    SMO.pll_err     = 0.0f;
-    SMO.theta_pll   = 0.0f;
-    SMO.theta_comp  = 0.0f;
-    SMO.ks_used     = 0.0f;
-    SMO.pll_integ   = 0.0f;
-    s_sphi_f        = 0.0f;
-
-    smo_update_discrete(50e-6f);
+    SMO.theta_pll = 0.0f;
+    SMO.theta_e = 0.0f;
+    SMO_Reset();
+    smo_update_discrete(1.0f / (float)MOTO_CURRENT_HZ);
 }
 
-
-/*==============================================================================
- * 一个控制周期跑一次（20 kHz，Ts = 50 µs）
- *============================================================================*/
-/* 函数名  SMO_Update()    功能  更新电流估计、反电势、相位和转速 */
+/***********************************************************
+ * 函数名  SMO_Update()
+ * @brief  推进滑模电流模型，提取反电势并更新带方向的 PLL
+ * @param  u_alpha、u_beta 为上一拍电压（V），i_alpha、i_beta 为本拍电流（A）。
+ * @param  Ts 为电流采样周期，单位 s。
+ * 输出    SMO.theta_e 为补偿后电角 rad，SMO.n_rpm 为带符号机械转速。
+ * @note   低反电势持续达到停转门限后仍更新电流模型，但不再积分噪声。
+ ***********************************************************/
 void SMO_Update(float u_alpha, float u_beta,
                 float i_alpha, float i_beta,
                 float Ts)
@@ -232,6 +233,18 @@ void SMO_Update(float u_alpha, float u_beta,
     if (SMO.i_beta_hat  >  SMO_I_HAT_MAX) { SMO.i_beta_hat  =  SMO_I_HAT_MAX; }
     if (SMO.i_beta_hat  < -SMO_I_HAT_MAX) { SMO.i_beta_hat  = -SMO_I_HAT_MAX; }
 
+    /* 保留电流预测以检测重新起转。持续低反电势时不允许同拍 PLL 覆盖零速。 */
+    if (s_stop_cnt >= SMO_STOP_N)
+    {
+        SMO.pll_err = 0.0f;
+        SMO.lock_quality = 0.0f;
+        SMO.reacq_cnt = 0u;
+        s_reacq_div = 0u;
+        s_sphi_f = 0.0f;
+        s_e_alpha_p = s_e_beta_p = s_cross_f = 0.0f;
+        return;
+    }
+
     /* 6. PLL 锁相环 */
     /* 先算相位误差 —— 失锁检测要用它 */
     cos_th = _mycos(SMO.theta_pll);
@@ -278,12 +291,12 @@ void SMO_Update(float u_alpha, float u_beta,
     }
     else
     {
-        s_sphi_f = 0.0f;                /* 反电势太小，不判断也不积累 */
+        s_sphi_f = 0.0f;
+        SMO.lock_quality = 0.0f;       /* 低反电势时不沿用上一次的鉴相误差。 */
     }
 
     {
-        static uint16_t s_reacq_div = 0u;
-        if (++s_reacq_div >= 200u)
+        if (++s_reacq_div >= SMO_REACQ_DECAY_N)
         {
             s_reacq_div = 0u;
             if (SMO.reacq_cnt > 0u) { SMO.reacq_cnt--; }
@@ -333,7 +346,11 @@ void SMO_Update(float u_alpha, float u_beta,
 #endif
 }
 
-/* 函数名  SMO_SetParams()    功能  校验并同步模型参数 */
+/***********************************************************
+ * 函数名  SMO_SetParams()
+ * @brief  分别校验并同步电流模型参数，刷新离散系数
+ * @param  rs 为相电阻（Ω），ls 为相电感（H）。越界项沿用当前值。
+ ***********************************************************/
 void SMO_SetParams(float rs, float ls)
 {
     if (rs > 0.1f && rs < 50.0f)  SMO.Rs = rs;      /* 合理范围护栏 */
@@ -341,9 +358,11 @@ void SMO_SetParams(float rs, float ls)
     smo_update_discrete(s_smo_ts);
 }
 
-/*强制复位（语义见 SMO.h）。
- * 停机/急停/退出闭环时调，解决"电机停了 n̂ 还挂着"的无输入自激。 */
-/* 函数名  SMO_Reset()    功能  清除动态估计状态，保留角度 */
+/***********************************************************
+ * 函数名  SMO_Reset()
+ * @brief  清除电流预测、反电势、方向统计和锁相历史
+ * @note   保留模型参数、PLL 相位和最近的输出角。再次接管前须重新满足切入条件。
+ ***********************************************************/
 void SMO_Reset(void)
 {
     SMO.pll_integ   = 0.0f;
@@ -365,13 +384,14 @@ void SMO_Reset(void)
     s_stop_cnt = 0u;
     s_sphi_f   = 0.0f;
     SMO.reacq_cnt = 0u;
+    SMO.lock_quality = 0.0f;
+    SMO.theta_comp = 0.0f;
+    SMO.ks_used = 0.0f;
+    s_reacq_div = 0u;
 
-    /*方向估计也要复位，否则下次起转时叉积带着旧符号，
-     * 反转起步会被判成正转，PLL 增益符号错一下就发散。 */
+    /* 清除上次方向，允许下一次以相反转向起步。 */
     s_e_alpha_p = 0.0f;
     s_e_beta_p  = 0.0f;
     s_cross_f   = 0.0f;
     SMO.dir     = 1.0f;
-
-    /* theta_pll / theta_e 故意保留：下次起转由 REACQ 的 atan2 重定位 */
 }

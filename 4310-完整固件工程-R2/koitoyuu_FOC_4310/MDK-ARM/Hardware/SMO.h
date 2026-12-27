@@ -2,6 +2,7 @@
 #define __SMO_H_
 
 #include "main.h"
+#include "moto_timing.h"
 
 /* SMO.h  滑模观测器估算反电势，PLL 跟踪转子电角度和带符号转速。 */
 
@@ -20,7 +21,8 @@
 
 /* 停机复位：E 低于此幅值持续 N 拍 → 清 PLL 积分与 ω̂ */
 #define SMO_STOP_E_V            (0.05f)     /* V ≈3 rpm 反电势 */
-#define SMO_STOP_N              (4000u)     /* 拍 200 ms */
+#define SMO_STOP_N              MOTO_TICKS_MS(MOTO_CURRENT_HZ, 200u)
+#define SMO_REACQ_DECAY_N       MOTO_TICKS_MS(MOTO_CURRENT_HZ, 10u)
 
 /* 电机参数（与 Moto.h 第五节保持一致） */
 #define SMO_RS_DEF              (5.23f)     /* 相电阻 Ω */
@@ -37,11 +39,11 @@
 #define SMO_WC_RAD              (8000.0f)   /* 截止角频率 rad/s ≈1273 Hz */
 #define SMO_LPF_K               (0.670f)    /* = e^(-wc·Ts)，Ts = 50 µs */
 
-/* PLL 过零重捕获（治快速反转卡 180°） */
+/* 持续鉴相误差过大时，按反电势方向重新定位 PLL。 */
 #define SMO_PLL_REACQ_EN        (1)
 #define SMO_REACQ_OK_V          (0.40f)     /* V 高于此才允许重捕获（≈26 rpm） */
 
-/* 失锁判据：归一化相位误差 |pll_err|/|E| = |sin(Δθ)|，与转速无关 */
+/* 重捕获判据使用归一化之前的鉴相误差，分母为 |E| + 0.02 V。 */
 #define SMO_REACQ_SIN_TH        (0.45f)     /* 低通均值阈值（≈平均 27°；失锁时收敛到 0.64） */
 #define SMO_REACQ_SIN_K         (0.002f)    /* 低通系数，τ ≈ 25 ms @20kHz */
 
@@ -87,7 +89,7 @@ typedef struct
 
     float lock_quality;     /* 归一化鉴相误差的滤波量，供诊断和重捕获使用。 */
 
-    uint16_t reacq_cnt;     /* 重捕获时递增，每 200 拍尝试减 1。外层与 SL_LOST_REACQ 比较。 */
+    uint16_t reacq_cnt;     /* 重捕获时递增，每 10 ms 尝试减 1。外层与 SL_LOST_REACQ 比较。 */
 
     float pll_err;          /* PLL 相位误差 ε（已乘 dir） */
     float theta_pll;        /* 补偿前的 PLL 角度 */

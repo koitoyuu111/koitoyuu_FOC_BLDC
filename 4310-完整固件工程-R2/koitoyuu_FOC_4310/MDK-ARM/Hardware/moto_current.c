@@ -355,7 +355,7 @@ static void Cur_FilterFeedback(void)
  * @brief  选择对齐或运行电流并更新给定斜坡
  * @param  step_a 为一拍允许的电流变化，单位 A。
  * 输出    写入 s_id_ramp_a 和 s_iq_ramp_a。
- * @note   速度与无感速度模式直接采用选定参考。位置和手动电流模式保留斜坡。
+ * @note   有感速度和已切入 SMO 的速度环直接使用 PI 给定。两种 I/F 入口均保留斜坡。
  ***********************************************************/
 static void Cur_RampReference(float step_a)
 {
@@ -370,7 +370,7 @@ static void Cur_RampReference(float step_a)
         iq_ref_a = 0.0f;
     }
 
-    if ((M0_Param.Mode == Speed_Mode) || (M0_Param.Mode == SL_Speed_Mode))
+    if ((M0_Param.Mode == Speed_Mode) || (M0_Param.cur_ang_src == CUR_ANG_SMO))
     {
         s_id_ramp_a = id_ref_a;
         s_iq_ramp_a = iq_ref_a;

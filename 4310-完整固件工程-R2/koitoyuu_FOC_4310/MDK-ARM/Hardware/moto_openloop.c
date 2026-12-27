@@ -200,45 +200,24 @@ void Moto_Open_Loop(void)
 
 }
 
-
-#define IF_ACC_RPM_S     (20.0f)  /* 保留常量，实际 I/F 加速度由运行参数 if_acc_rpm_s 决定。 */
-
 /***********************************************************
  * 函数名  Moto_IF_Loop()
- * @brief  按 I/F 目标方向选择转矩电流并调用内环
- * 输出    启动对齐和角度推进由电流环完成。
- * @note   若自动切换已经接管，本拍直接返回。
+ * @brief  按 I/F 目标方向生成强拖电流，随后执行一次电流闭环
+ * 输出    d、q 轴目标单位 A。对齐期间由电流环使用 if_align。
+ * @note   切换判据由 Moto_SL_Speed_Loop() 统一处理。零速目标不施加 q 轴强拖。
  ***********************************************************/
 void Moto_IF_Loop(void)
 {
-    /* IF_Mode 也要做自动切换判断。 */
-    if (Moto_SL_AutoSwitch() != 0u)
-    {
-        /* 切换成功后立即返回，本拍不再写入开环参考。 */
-        return;
-    }
+    const float target_rpm = M0_Param.if_target_rpm;
+    float iq_a = 0.0f;
 
-    /* I/F 只更新目标，角度积分由电流环执行。 */
-    /* 仅在开环角度源下更新，避免覆盖刚切入的 SMO。 */
-    if (M0_Param.cur_ang_src != CUR_ANG_SMO)
+    if (M0_Param.ol_stage != OL_ALIGN)
     {
-        M0_Param.cur_ang_src = CUR_ANG_OL;
+        if (target_rpm > 0.0f) { iq_a = M0_Param.if_iq; }
+        if (target_rpm < 0.0f) { iq_a = -M0_Param.if_iq; }
     }
-
-    /* 先完成静态对齐，再给定旋转电流。 */
-    if (M0_Param.ol_stage == OL_ALIGN)
-    {
-        /* 对齐电流由内环处理。 */
-    }
-    else
-    {
-        /* 电流给定：q 轴固定、d 轴 0 → 电流环闭环（非 Speed_Mode 时用 Iq_tgt） */
-        M0_Param.Id_tgt = 0.0f;
-        M0_Param.Iq_tgt = (M0_Param.if_target_rpm < 0.0f) ? (-M0_Param.if_iq)
-                                                          : ( M0_Param.if_iq);
-        /* 将 I/F 目标写入指令转速镜像，单位 rpm。 */
-        M0_Param.n_cmd_rpm = M0_Param.if_target_rpm;
-    }
-
+    M0_Param.Id_tgt = 0.0f;
+    M0_Param.Iq_tgt = iq_a;
+    M0_Param.n_cmd_rpm = target_rpm;
     Moto_Current_Loop();
 }

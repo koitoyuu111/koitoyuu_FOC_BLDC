@@ -41,7 +41,7 @@ void Moto_Current_SetIqRef(float iq_a); /* 顶住 Iq 斜坡内部状态（无感
 
 /* 无感切入/切出（手动 0x67 和自动切换共用同一套动作） */
 uint8_t Moto_SL_Engage(void);
-void    Moto_SL_Disengage(void);
+void    Moto_SL_Reset(void);
 
 
 /**** 模块间接口（按功能拆分后，这几个函数被兄弟模块调用，外部不要直接用）****/
@@ -53,16 +53,15 @@ void    Moto_IF_Loop(void);             /* moto_openloop.c：无感环切入前�
 void    Moto_OpenLoop_Stage(float w_target, float dw_step);  /* moto_openloop.c：电流环的 IF 分支要用 */
 void    Moto_OpenLoop_Angle(float Ts);                       /* moto_openloop.c */
 void    Moto_SL_Speed_Loop(void);       /* moto_sl.c     */
-uint8_t Moto_SL_AutoSwitch(void);       /* moto_sl.c     */
 
 extern uint8_t g_spd_div;               /* 速度外环分频计数（三个外环共用） */
 
 
 /**** 全局状态（定义在 Moto_Task.c）****/
-/* 0x67 切入无感时的"相位对齐量"（rad, 电角）。 */
+/* 手动或自动切入无感时的电角度对齐量，单位 rad。 */
 extern float g_sl_align_off;
 
-/* 0x67 切换后的"静默期"计数器（拍，20 kHz）。 */
+/* 切入后等待编码器测速差滤波收敛的剩余拍数。 */
 extern uint16_t g_sl_settle;
 
 /* 无感速度参考（rpm）。IF_RAMP_BYPASS_SL 非零时直通，否则按斜率跟随目标。 */

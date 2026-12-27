@@ -2,6 +2,10 @@
 #include <stdint.h>
 #include <assert.h>
 #include <stdio.h>
+#include <stdlib.h>
+/* MinGW 的默认断言会弹窗，使无人值守测试只能等到超时。 */
+#undef assert
+#define assert(x) do { if (!(x)) { fprintf(stderr, "FAIL line %d: %s\n", __LINE__, #x); exit(1); } } while (0)
 #define __IO volatile
 #define __get_IPSR() 0u
 #define __get_PRIMASK() 0u
@@ -25,35 +29,35 @@ uint32_t HAL_GetTick(void);
 #include "moto_current.c"
 #include "moto_pos.c"
 #include "control_functions.inc"
+#include "moto_openloop.c"
+#include "moto_sl.c"
+#include "SMO.c"
 
 static uint8_t pending, ready, healthy, clock_events;
 static unsigned samples;
 volatile uint8_t g_stop_reason;
 Enc_Data_t g_enc;
-SMO_t SMO;
+volatile uint8_t VOFA_CalibResult;
 uint8_t Vofa_ProtoStopPending(void) { return pending; }
 uint8_t Moto_SamplingReady(void) { return ready; }
 uint8_t Enc_IsHealthy(void) { return healthy; }
 void Enc_MechFiltered_Reset(void) {}
 void Enc_Update(void) { samples++; }
 float Enc_Theta(float a, float b, float c) { return 0.0f; }
-void SMO_Init(void) {}
-void SMO_Update(float a, float b, float c, float d, float t) {}
+void Calib_ThetaAccum(void) {}
+void Calib_EncDirCheck(void) {}
+uint8_t Calib_AutoBusy(void) { return 0; }
 float Cog_Comp(void) { return 0.5f; }
 void Moto_DSP(struct Moto_Param *m) {}
 static unsigned pwm_updates;
 void Moto_upDate(struct Moto_Param *m) { ++pwm_updates; }
 void Moto_VOFA_Update(void) {}
-void Moto_OpenLoop_Stage(float a, float b) {}
-void Moto_OpenLoop_Angle(float t) {}
-void Moto_Open_Loop(void) {}
+
 void Moto_Speed_Loop(void) {}
 float Enc_MechRadDir(float d) { return 1.0f; }
 static float fake_pos=1;
 float Enc_MechFiltered(float t, float d,float offset) { return fake_pos-offset; }
-void Moto_Speed_PI(float target) {}
-void Moto_IF_Loop(void) {}
-void Moto_SL_Speed_Loop(void) {}
+void Moto_Speed_PI(float target) { Moto_Current_Loop(); }
 void Moto_Identify_Step(void) {}
 
 uint32_t HAL_GetTick(void)
@@ -69,7 +73,96 @@ static void tick(unsigned count)
     while (count--) { Moto_Handler(); }
 }
 
-void SMO_SetParams(float rs,float ls){}
+/* 在每个 ADC 周期前注入可重复的观测结果，仍走实际调度、换相和电流环。 */
+static void sl_tick(float rpm, float emf)
+{
+    SMO.n_rpm = rpm;
+    SMO.omega_e = rpm * (_2PI * M_4310_Pole / 60.0f);
+    SMO.dir = rpm < 0.0f ? -1.0f : 1.0f;
+    SMO.theta_e = foc_wrap_2pi(M0_Param.wt + 0.2f);
+    SMO.E_mag = emf;
+    SMO.lock_quality = 0.0f;
+    SMO.reacq_cnt = 0;
+    tick(1);
+}
+
+static void sl_start(enum Moto_Mode mode, float rpm)
+{
+    Moto_Set_Mode(mode);
+    SMO_Init();
+    M0_Param.smo_en = M0_Param.sl_auto_en = 1u;
+    M0_Param.smo_zero_off = 0.0f;
+    M0_Param.Pole = M_4310_Pole;
+    M0_Param.ol_stage = OL_RUN;
+    M0_Param.ol_theta = M0_Param.wt = 6.2f;
+    M0_Param.ol_w = rpm * (_2PI * M_4310_Pole / 60.0f);
+    M0_Param.if_target_rpm = rpm;
+    M0_Param.if_iq = 0.45f;
+    M0_Param.if_acc_rpm_s = 20.0f;
+    Moto_Set_State(moto_Start);
+}
+
+static void test_sensorless(void)
+{
+    for (unsigned path = 0; path < 2; ++path) {
+        const float rpm = path ? -200.0f : 200.0f;
+        sl_start(path ? IF_Mode : SL_Speed_Mode, rpm);
+        unsigned before = pwm_updates;
+        for (unsigned i=0; i<SL_AUTO_UP_N-1; ++i) sl_tick(rpm,3);
+        assert(M0_Param.cur_ang_src == CUR_ANG_OL);
+        float previous = M0_Param.wt;
+        sl_tick(rpm,3);
+        assert(M0_Param.cur_ang_src == CUR_ANG_SMO && M0_Param.Mode == SL_Speed_Mode);
+        assert(fabsf(foc_wrap_pi(M0_Param.wt - previous)) < .00001f);
+        assert(pwm_updates - before == SL_AUTO_UP_N);
+        assert(M0_Param.spd_target_rpm == rpm);
+        for (unsigned i=0; i<SL_LOST_N; ++i) sl_tick(0,0);
+        assert(M0_Param.State==moto_Stop && g_stop_reason==8 && !M0_Param.Iq_tgt);
+    }
+    /* 前一轮接近满窗时停止，重新启动须拿到全新的窗口。 */
+    sl_start(IF_Mode, 200);
+    for (unsigned i=1; i<SL_AUTO_UP_N; ++i) sl_tick(200,3);
+    Moto_Set_State(moto_Stop);
+    assert(g_sl_auto_dbg == -1 && !M0_Param.if_target_rpm && !SMO.n_rpm);
+    sl_start(SL_Speed_Mode, 200);
+    sl_tick(200,3);
+    assert(M0_Param.cur_ang_src == CUR_ANG_OL && s_window_ticks==1);
+    for (unsigned i=0; i<SL_AUTO_UP_N; ++i) sl_tick(-200,3);
+    assert(M0_Param.cur_ang_src == CUR_ANG_OL);
+
+    /* 手动请求不能绕过对齐、待处理停止或非有限观测值。重复请求不重启交接。 */
+    sl_start(IF_Mode, 200);
+    M0_Param.sl_auto_en=0;
+    SMO.n_rpm=200;SMO.E_mag=3;SMO.theta_e=0.1f;
+    M0_Param.ol_stage=OL_ALIGN;assert(!Moto_SL_Engage());
+    M0_Param.ol_stage=OL_RUN;pending=CMD_STOP;assert(!Moto_SL_Engage());pending=0;
+    SMO.n_rpm=NAN;assert(!Moto_SL_Engage());
+    SMO.n_rpm=-200;assert(!Moto_SL_Engage());
+    SMO.n_rpm=200;SMO.reacq_cnt=SL_LOST_REACQ;assert(!Moto_SL_Engage());
+    SMO.reacq_cnt=0;SMO.lock_quality=1;assert(!Moto_SL_Engage());SMO.lock_quality=0;
+    M0_Param.cur_i_q=.25f;M0_Param.Iq=.1f;M0_Param.spd_iq_max=.012f;
+    assert(Moto_SL_Engage() && M0_Param.cur_i_q==.25f && M0_Param.Iq_tgt==.012f);
+    assert(!Moto_SL_Engage() && M0_Param.State==moto_Start);
+    M0_Param.if_target_rpm=M0_Param.spd_target_rpm=0;
+    M0_Param.sl_auto_en=1;
+    for (unsigned i=1; i<SL_AUTO_DN_N; ++i) sl_tick(100,1.5f);
+    assert(M0_Param.cur_ang_src==CUR_ANG_SMO && g_sl_spd_ref>170 && g_sl_spd_ref<190);
+    sl_tick(100,1.5f);
+    assert(M0_Param.cur_ang_src==CUR_ANG_OL && M0_Param.State==moto_Start);
+    assert(!M0_Param.if_target_rpm && !M0_Param.Iq_tgt && VOFA_CalibResult==39);
+    assert(M0_Param.ol_stage==OL_RUN && M0_Param.ol_w>0);
+    Moto_Set_State(moto_Stop);
+
+    /* 低反电势达到停转时限后，微小残差不能在同一拍重新写入非零转速。 */
+    SMO_Init();
+    SMO.E_alpha=0.01f;
+    s_stop_cnt=SMO_STOP_N-1;
+    SMO_Update(0,0,0,0,1.0f/Cur_Loop_Fre);
+    assert(!SMO.n_rpm && !SMO.pll_integ && !SMO.pll_err);
+    SMO.lock_quality=.5f;s_reacq_div=5;SMO_Reset();
+    assert(!SMO.lock_quality && !s_reacq_div);
+    puts("PASS I/F to SMO: both entries, directions, window, PWM continuity, guards, loss, zero and reset");
+}
 int main(void)
 {
     assert(!isfinite(_my_sinf(INFINITY)) && !isfinite(_my_cosf(NAN)));
@@ -283,6 +376,7 @@ int main(void)
     g_enc.rpm=0;
     puts("PASS MIT torque, current clamp, wrap, deadline and speed protection");
 
+    test_sensorless();
     ADC1->JDR1 = 0;
     Moto_Calib_Restart();
     tick(1);

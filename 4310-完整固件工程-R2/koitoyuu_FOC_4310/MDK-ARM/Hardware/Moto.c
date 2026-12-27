@@ -942,6 +942,7 @@ void Moto_Set_State(enum Moto_State x)
     {
         enum Moto_State previous = M0_Param.State;
         M0_Param.State = moto_Stop;
+        M0_Param.smo_cal_on = 0u;
         M0_Param.sweep_tick = M0_Param.sweep_stable = 0;
         PWM_Set_CCR_A(0);
         PWM_Set_CCR_B(0);
@@ -958,6 +959,16 @@ void Moto_Set_State(enum Moto_State x)
         if (previous != moto_Stop)
         {
             if (g_stop_reason == 0u) { g_stop_reason = 7u; }
+            if (M0_Param.Mode == IF_Mode || M0_Param.Mode == SL_Speed_Mode)
+            {
+                /* 用户停机与保护停机共用，禁止下次使能沿用旧窗口、速度和观测角。 */
+                Moto_SL_Reset();
+                M0_Param.cur_ang_src = CUR_ANG_OL;
+                M0_Param.if_target_rpm = 0.0f;
+                M0_Param.spd_target_rpm = 0.0f;
+                Moto_OpenLoop_Reset();
+                SMO_Reset();
+            }
             Moto_Current_Reset();
             M0_Param.Id_tgt = 0.0f;
             M0_Param.Iq_tgt = 0.0f;

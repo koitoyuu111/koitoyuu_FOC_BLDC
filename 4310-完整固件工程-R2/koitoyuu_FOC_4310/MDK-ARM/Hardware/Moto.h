@@ -32,7 +32,7 @@
  *============================================================================*/
 
 #define IF_RAMP_BYPASS_IF   (0u)    /* I/F 强拖段 0 = 按斜率爬，1 = 阶跃 */
-#define IF_RAMP_BYPASS_SL   (1u)    /* SMO 闭环段 0 = 按斜率爬，1 = 阶跃 */
+#define IF_RAMP_BYPASS_SL   (0u)    /* SMO 闭环段 0 = 按斜率爬，1 = 阶跃 */
 
 
 
@@ -71,21 +71,22 @@
 #define SL_LOST_REACQ           (3u)        /* 次，PLL 重捕获计数 ≥ 此判失锁 */
 #define SL_ENC_XCHECK_EN        (0)         /* 编码器交叉校验开关，无感本体不需要 */
 #define SL_LOST_DN_RPM          (400.0f)    /* rpm，|n̂ − n_real| 超此判跑飞（仅 XCHECK 开时有效） */
-#define SL_LOST_N               (2000u)     /* 拍，连续 100 ms 才认失锁 */
+#define SL_LOST_N               MOTO_TICKS_MS(MOTO_CURRENT_HZ, 100u)  /* 连续失锁确认 */
+#define SL_SETTLE_N             MOTO_TICKS_MS(MOTO_CURRENT_HZ, 200u)  /* 编码器交叉检查等待 */
 #define SL_DN_LPF_K             (0.002f)    /* 转速差的低通系数（τ ≈ 25 ms），先滤再判 */
 
-#define SL_SPD_GAIN_SCALE       (0.05f)     /* 无感速度环 Kp/Ki 同比缩放，压穿越到 PLL 带宽 1/3 */
+#define SL_SPD_GAIN_SCALE       (0.05f)     /* 无感速度环 Kp/Ki 同比缩放，减小观测速度波动对电流目标的影响 */
 #define SL_SPD_IQ_MAX_A         (0.50f)     /* A，无感速度环输出限幅 */
 #define SL_IQ_HOLD_MAX_A        (0.03f)     /* A，切换瞬间灌进速度环积分器的初值上限 */
 #define SL_SPD_SLEW_RPM_S       (200.0f)    /* rpm/s，无感闭环目标转速斜坡 */
 
 #define SL_AUTO_UP_RPM          (160.0f)    /* rpm，升到此转速以上准备切无感 */
 #define SL_AUTO_UP_E            (2.0f)      /* V，反电势最低要求（双保险） */
-#define SL_AUTO_UP_N            (4000u)     /* 拍，统计窗口 200 ms */
+#define SL_AUTO_UP_N            MOTO_TICKS_MS(MOTO_CURRENT_HZ, 200u)
 #define SL_AUTO_DN_RPM          (120.0f)    /* rpm，掉到此转速以下退回 I/F */
-#define SL_AUTO_DN_N            (2000u)     /* 拍，统计窗口 100 ms */
-#define SL_AUTO_UP_PCT          (65u)       /* %，窗口内满足率超过此值就切 */
-#define SL_AUTO_DN_PCT          (60u)       /* %，窗口内满足率超过此值就退 */
+#define SL_AUTO_DN_N            MOTO_TICKS_MS(MOTO_CURRENT_HZ, 100u)
+#define SL_AUTO_UP_PCT          (65u)       /* %，窗口内满足率达到此值就切 */
+#define SL_AUTO_DN_PCT          (60u)       /* %，窗口内满足率达到此值就退 */
 
 #define SL_REV_ENGAGE_EN        (1)         /* 1 = 反转也允许切无感；0 = 反转只走 I/F */
 #define SL_ALIGN_DECAY          (0.9998f)   /* 切换时角度偏置每拍衰减系数，τ ≈ 0.25 s */
@@ -311,7 +312,7 @@ struct Moto_Param
     __IO float    ang_err;          /* 角度误差 rad */
     __IO float    spd_ref;          /* 速度环实际用的目标 rpm（用户目标或角度环输出） */
     __IO uint8_t  ang_on;           /* 1 = 本拍角度环生效 */
-    __IO uint8_t  smo_en;           /* 1 = SMO+PLL 观测器运行（只观测不闭环） */
+    __IO uint8_t  smo_en;           /* 1 = 更新 SMO 与 PLL，是否接管由 cur_ang_src 决定 */
     __IO float    smo_zero_off;     /* SMO 零偏 θ̂−wt 均值 rad */
     __IO float    smo_cal_sum;      /* 零偏校准累加器 */
     __IO uint16_t smo_cal_cnt;      /* 零偏校准计数 */

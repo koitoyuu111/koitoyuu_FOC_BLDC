@@ -56,16 +56,26 @@ static void Vofa_Stop(uint8_t reason)
     M0_Param.Id_tgt = M0_Param.Iq_tgt = 0.0f;
     M0_Param.spd_target_rpm = M0_Param.spd_integ = 0.0f;
     M0_Param.pos_err = 0.0f;
-    /* 重启无感环必须从强拖重新捕获，不能沿用已清零的观测角。 */
-    if (M0_Param.Mode == SL_Speed_Mode || M0_Param.Mode == IF_Mode)
+    /* 待机重复停止也撤销旧角度源，运行中停机的窗口清理由 Moto_Set_State 完成。 */
+    if (M0_Param.Mode == IF_Mode || M0_Param.Mode == SL_Speed_Mode)
     {
         M0_Param.cur_ang_src = CUR_ANG_OL;
-        g_sl_align_off = 0.0f;
-        g_sl_settle = 0u;
-        g_sl_spd_ref = 0.0f;
-        Moto_OpenLoop_Reset();
     }
     SMO_Reset();
+}
+
+/***********************************************************
+ * 函数名  Vofa_SetSensorlessTarget()
+ * @brief  在角度源切换前后同步 I/F 和无感速度目标
+ * @param  target_rpm 为已通过对应命令范围检查的机械转速，单位 rpm。
+ ***********************************************************/
+static void Vofa_SetSensorlessTarget(float target_rpm)
+{
+    uint32_t mask = __get_PRIMASK();
+    __disable_irq();
+    M0_Param.if_target_rpm = target_rpm;
+    if (M0_Param.cur_ang_src == CUR_ANG_SMO) { M0_Param.spd_target_rpm = target_rpm; }
+    __set_PRIMASK(mask);
 }
 
 /* 仅在收到带序号的查询时插入一行，不改变 12 通道波形。 */
@@ -281,6 +291,8 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             break;
 
         case CMD_OL_RESET:                          /* 0x06 复位开环流程 */
+            if (M0_Param.State == moto_Start &&
+                (M0_Param.Mode == IF_Mode || M0_Param.Mode == SL_Speed_Mode)) { break; }
             Moto_OpenLoop_Reset();
             break;
 
@@ -340,7 +352,7 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             break;
 
         case CMD_OL_RPM:
-            /* 速度模式下 0x15 = 闭环目标转速（Iq_tgt 复用为速度指令） */
+            /* 有感速度模式用 spd_target_rpm，I/F 与 SMO 使用同一个有符号目标。 */
             if (M0_Param.Mode == Speed_Mode)
             {
                 /*钳位 ±500 → ±1500。
@@ -349,20 +361,11 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
                 g_sl_spd_ref = g_enc.rpm * M0_Param.enc_dir;   /* 斜坡从当前转速起 */
                 break;
             }
-            /*I/F / 无感速度环下 0x15 也当"目标转速"用 ——
-             * 否则这条命令在这两个模式里被后面每拍的目标覆盖，静默失效，
-             * 用户只能去记 0x64。语义和 0x64 完全一样。 */
-            if ((M0_Param.Mode == IF_Mode) || (M0_Param.Mode == SL_Speed_Mode))
+            if (M0_Param.Mode == IF_Mode || M0_Param.Mode == SL_Speed_Mode)
             {
-                /* 若已进入无感闭环，同步更新速度 PI 的目标，单改 I/F 目标不会改变当前给定。 */
-                M0_Param.if_target_rpm = _myClamp(v, -1500.0f, 1500.0f);
-
-                if (M0_Param.cur_ang_src == CUR_ANG_SMO)
-                {
-                    M0_Param.spd_target_rpm = _myClamp(v, -1500.0f, 1500.0f);
-                }
+                Vofa_SetSensorlessTarget(_myClamp(v, -1500.0f, 1500.0f));
                 break;
-            }                            /* 0x15 目标转速 rpm（负 = 反转） */
+            }
             /* 直接给转速，内部换算成电频率：  f_e = rpm × 极对数 / 60
              * （14 对极：42.86 rpm ↔ 10 Hz、454 rpm ↔ 106 Hz）
              * 负值就是反转 —— 磁场角度自己往反方向积分，V/f 电压整体取负。 */
@@ -617,11 +620,20 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             }
             break;
 
-        case CMD_SMO_EN:                            /* 0x5B SMO 观测器开关（默认开）*/
-            if (M0_Param.State == moto_Start && M0_Param.cur_ang_src == CUR_ANG_SMO &&
-                v < 0.5f) { break; }
-            M0_Param.smo_en = (v >= 0.5f) ? 1u : 0u;
+        case CMD_SMO_EN:                            /* 0x5B 观测器开关 */
+        {
+            const uint8_t enable = (uint8_t)(v >= 0.5f);
+            uint32_t mask = __get_PRIMASK();
+            __disable_irq();
+            if (enable != M0_Param.smo_en && M0_Param.cur_ang_src != CUR_ANG_SMO)
+            {
+                M0_Param.smo_en = enable;
+                M0_Param.smo_cal_on = 0u;
+                SMO_Reset();
+            }
+            __set_PRIMASK(mask);
             break;
+        }
 
         case CMD_SET_DC:                            /* 0x5E 设置母线电压 V */
             /* DC 用于占空比换算。此命令更新控制模型中的母线电压，独立于 ADC 的实时测量值。 */
@@ -702,66 +714,48 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             Moto_Identify_Start();
             break;
 
-        case CMD_IF_START:                          /* 0x63 I/F 强拖启动 */
+        case CMD_IF_START:                          /* 0x63 选择 I/F */
+        case CMD_SL_SPEED:                          /* 0x66 选择无感速度环 */
+            /* 两个入口均在停机状态下准备，显式使能后从开环对齐开始。 */
             Vofa_AbortBgTasks();
+            Moto_Set_Mode(cmd_id == CMD_IF_START ? IF_Mode : SL_Speed_Mode);
             Moto_Current_Reset();
-            Moto_OpenLoop_Reset();                  /* ol_stage=OL_ALIGN、ol_t/ol_w/ol_theta=0 */
+            Moto_OpenLoop_Reset();
+            Moto_SL_Reset();
+            SMO_Reset();
             M0_Param.if_target_rpm = 0.0f;
-            M0_Param.cur_ang_src   = CUR_ANG_OL;
-            Moto_Set_Mode(IF_Mode);
+            M0_Param.spd_target_rpm = 0.0f;
             break;
 
-        case CMD_IF_RPM:                            /* 0x64 目标转速 rpm（I/F 和无感通用）*/
-            /* 补上无感闭环的目标写入。 */
-            if (v > -1500.0f && v < 1500.0f)
+        case CMD_IF_RPM:                            /* 0x64 I/F 与无感共用机械转速 */
+            if (v > -1500.0f && v < 1500.0f &&
+                (M0_Param.Mode == IF_Mode || M0_Param.Mode == SL_Speed_Mode))
             {
-                M0_Param.if_target_rpm = v;
-
-                if (M0_Param.cur_ang_src == CUR_ANG_SMO)
-                {
-                    M0_Param.spd_target_rpm = v;    /* 闭环：改终值，斜坡负责平滑 */
-                }
+                Vofa_SetSensorlessTarget(v);
             }
             break;
 
-        case CMD_SL_SPEED:                          /* 0x66 无感速度环 */
-            Vofa_AbortBgTasks();
-            Moto_Current_Reset();                   /* 同上：清残留积分 */
-            Moto_OpenLoop_Reset();                  /* 同上：从 ALIGN 起步 */
-            M0_Param.if_target_rpm = 0.0f;
-            M0_Param.cur_ang_src   = CUR_ANG_OL;
-            Moto_Set_Mode(SL_Speed_Mode);
-            break;
-
-        case CMD_SL_CLOSE:                          /* 0x67 切入 SMO 观测角闭环 */
-            /* 整套动作已抽到 Moto_Task.c 的 Moto_SL_Engage() */
+        case CMD_SL_CLOSE:                          /* 0x67 手动切入 SMO */
+        {
+            /* 相邻两次采样之间完整发布，禁止主循环与自动切入交叉修改同一组状态。 */
+            uint32_t mask = __get_PRIMASK();
+            __disable_irq();
             if ((M0_Param.Mode != IF_Mode && M0_Param.Mode != SL_Speed_Mode) ||
-                Calib_AutoBusy() || Cog_AutoBusy() || Moto_SL_Engage() == 0u)
+                Calib_AutoBusy() || Cog_AutoBusy() || !Moto_SL_Engage())
             {
                 VOFA_CalibResult = 31u;
             }
+            __set_PRIMASK(mask);
             break;
+        }
 
-
-        case CMD_IF_STOP:                           /* 0x65 退出 I/F / 无感速度环 */
-            if ((M0_Param.Mode == IF_Mode) || (M0_Param.Mode == SL_Speed_Mode))
+        case CMD_IF_STOP:                           /* 0x65 退出 I/F 或无感速度环 */
+            if (M0_Param.Mode == IF_Mode || M0_Param.Mode == SL_Speed_Mode)
             {
-                M0_Param.Id_tgt = 0.0f;
-                M0_Param.Iq_tgt = 0.0f;
-                /*出口要把入口写过的东西收回来 ——
-                 * 清目标转速、退出停机、并把角度源还给编码器。
-                 * 不收 cur_ang_src 的话，接着按 0x08 有感速度环会拿
-                 * 开环积分角当转子角跑（而且 ol_w 还挂在 I/F 转速上）。 */
-                M0_Param.if_target_rpm = 0.0f;
-                M0_Param.ol_w          = 0.0f;
-                M0_Param.cur_ang_src   = CUR_ANG_ENC;
-                /*无感闭环的速度目标也要收 —— 不收的话，
-                 * 退出后再按 0x08 进有感速度环会拿残留目标自启动。 */
-                M0_Param.spd_target_rpm = 0.0f;
-                M0_Param.spd_integ      = 0.0f;
+                /* 先停机，再改变角度源，避免中断中误用编码器角运行无感外环。 */
+                Vofa_Stop(1u);
                 Moto_Set_Mode(IDLE_Mode);
-                Moto_Set_State(moto_Stop);
-                SMO_Reset();                        /*退出闭环也清观测器 */
+                M0_Param.cur_ang_src = CUR_ANG_ENC;
             }
             break;
 
@@ -807,10 +801,19 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             break;
 
         case CMD_SMO_ZERO:                          /* 0x5C SMO 零偏校准触发 */
-            /* 开始累计观测电角与反馈角的差值。有效采样数达到 SMO_BIAS_TICKS 后更新 smo_zero_off。 */
-            M0_Param.smo_cal_on  = 1u;
-            M0_Param.smo_cal_cnt = 0u;
-            M0_Param.smo_cal_sum = 0.0f;
+            /* 仅用已标定的编码器电角作独立参考。强拖角与观测角均不能充当真值。 */
+            if (M0_Param.State == moto_Start && M0_Param.smo_en && M0_Param.calib_ok &&
+                M0_Param.cur_ang_src == CUR_ANG_ENC && Enc_IsHealthy() &&
+                (M0_Param.Mode == Current_Mode || M0_Param.Mode == Speed_Mode ||
+                 M0_Param.Mode == Position_Mode))
+            {
+                uint32_t mask = __get_PRIMASK();
+                __disable_irq();
+                M0_Param.smo_cal_cnt = 0u;
+                M0_Param.smo_cal_sum = 0.0f;
+                M0_Param.smo_cal_on = (uint8_t)(M0_Param.State == moto_Start);
+                __set_PRIMASK(mask);
+            }
             break;
 
         case CMD_POS_KP:                            /* 0x59 位置环 P (rpm/rad) */
