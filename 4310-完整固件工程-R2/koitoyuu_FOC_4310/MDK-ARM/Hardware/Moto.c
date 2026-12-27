@@ -811,7 +811,9 @@ void Moto_VOFA_BuildFrame(float *ch)
     case VOFA_GRP_SL:
     {
         const uint8_t stage = Moto_SmoStage();
-        const uint8_t valid = (uint8_t)(M0_Param.calib_ok && Enc_IsHealthy());
+        /* 短时丢帧允许控制环外推，但精度统计只使用本拍实际收到的编码器码值。 */
+        const uint8_t valid = (uint8_t)(M0_Param.calib_ok && Enc_IsHealthy() &&
+                                        g_enc.missed == 0u);
         /* 观测角扣除静态零偏。交接对齐量仅作用于换相角，不能混入观测精度测量。
          * 始终从本拍编码器原码独立计算电角，禁止用闭环后的 Park 角作参考。
          * 无效值使用范围外有限数，避免 JustFloat 的非数值帧尾歧义。 */

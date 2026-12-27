@@ -21,6 +21,12 @@ def main():
     for name in ("ADC1_2_IRQHandler", "Moto_Set_State", "Moto_Set_Mode"):
         start = motor.index("void " + name + "(")
         functions.append(motor[start:motor.index("\n}", start) + 2])
+    # 与板上使用相同的原码、方向、极对数和零点换算，不能用预设角代替。
+    encoder = (HW / "encoder.c").read_text(encoding="utf-8")
+    functions.extend(line for line in encoder.splitlines()
+                     if line.startswith(("#define ENC_2PI ", "#define ENC_INV_2PI ")))
+    start = encoder.index("float Enc_Theta(")
+    functions.append(encoder[start:encoder.index("\n}", start) + 2])
     # 直接引用生产组帧分支，独立检查接管前后的槽位、单位和故障占位。
     start = motor.index("static uint8_t Moto_SmoStage(")
     functions.append(motor[start:motor.index("\n}", start) + 2])
