@@ -20,6 +20,7 @@ static void Moto_Mit_Loop(void)
     float delta_rad = Enc_MechRadDir(M0_Param.enc_dir) - mit->origin_rad;
     const float speed_rad_s = g_enc.rpm * M0_Param.enc_dir * 0.104719755f;
     const float limit_a = M0_Param.spd_iq_max;
+    const float max_a = limit_a < MIT_MAX_A ? limit_a : MIT_MAX_A;
     float torque_nm = 0.0f;
 
     if (delta_rad > 3.14159265f) { delta_rad -= 6.28318531f; }
@@ -51,7 +52,6 @@ static void Moto_Mit_Loop(void)
     mit->request_nm = torque_nm;
     M0_Param.Id_tgt = 0.0f;
     /* 限制目标电流，不把估算力矩当作实际轴端力矩。 */
-    const float max_a = limit_a < MIT_MAX_A ? limit_a : MIT_MAX_A;
     M0_Param.Iq_tgt = _myClamp(torque_nm / mit->kt, -max_a, max_a);
     Moto_Current_Loop();
     return;
