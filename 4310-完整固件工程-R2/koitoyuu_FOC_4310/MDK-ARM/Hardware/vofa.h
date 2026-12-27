@@ -123,7 +123,7 @@ enum VOFA_CmdId
     CMD_DRIVER_REINIT   = 0x75,     /* 仅停机、无急停且参数为 1 时受控重初始化（绝不自启动电机） */
     CMD_TRACE_ARM       = 0x76,     /* 1 等待有感电流目标变化，0 取消 */
     CMD_TRACE_READ      = 0x77,     /* USB read-only */
-    /* 0xB0..BF encoder RAM, 0x7E/7F control/save, 0xC0 cog RAM. 0x77 pages 194..199 */
+    /* 0xB0..BF encoder RAM, 0x7E/7F control/save, 0xC0 cog RAM. 0xC1 encoder test. 0x77 pages 194..201 */
     CMD_EMERGENCY       = VOFA_ESTOP_ID      /* 急停 */
 };
 

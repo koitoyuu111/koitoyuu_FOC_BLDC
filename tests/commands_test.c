@@ -357,7 +357,18 @@ int main(void)
             assert(!memcmp(w+7,cf+4*(page-194),page==197?8:16));
         }
         { uint32_t w[13]={0};Fit_Health(w);assert(w[6]==g_enc.accepted && (w[4]&1));
-          Fit_CogStatus(w);assert(w[11]==512*1024+200); }
+          Fit_CogStatus(w);assert(w[11]==512*1024+200);
+          healthy=g_enc.en=1;g_enc.missed=0;
+          cmd(0xc1,99);assert(enc_test_state==1);
+          ticks+=800;g_enc.accepted+=16000;Vofa_EncoderTestPoll();
+          w[2]=201; Fit_TestReply(w);assert(w[3]==99 && (w[4]>>8)==2);
+          cmd(0xc1,100);g_enc.timeout++;ticks+=801;g_enc.accepted+=16000;
+          Vofa_EncoderTestPoll();assert(enc_test_state==3);
+          cmd(0xc1,101);ticks+=801;Vofa_EncoderTestPoll();assert(enc_test_state==3);
+          cmd(0xc1,102);M0_Param.State=moto_Start;Vofa_EncoderTestPoll();
+          assert(enc_test_state==3);cmd(0xc1,103);assert(enc_test_token==102);
+          M0_Param.State=moto_Stop;
+        }
         cmd(0x7e,1);assert(g_enc.fit_on);
         M0_Param.State=moto_Start;cmd(0x7e,3);assert(fit_error && g_enc.fit_on);
         M0_Param.State=moto_Stop;

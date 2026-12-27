@@ -4,6 +4,7 @@
 
 /* 命令派发（实现在 vofa_cmd.c，属业务层，故不放进公共头） */
 void Vofa_CmdDispatch(uint8_t cmd, float val);
+void Vofa_EncoderTestPoll(void);
 
 /* ============================================================================
  *  业务上报变量组（定义在这里，声明在 vofa.h）
@@ -204,6 +205,7 @@ void VOFA_Poll(void)
 
     /* 每轮处理一条，后台状态机及 OTA 不会被连续命令饿死。
      * 仅保护取出快照的数条操作，绝不关中断执行业务、I2C 或 Flash。 */
+    Vofa_EncoderTestPoll();
     if (Vofa_ProtoHasCmd())
     {
         mask = __get_PRIMASK();

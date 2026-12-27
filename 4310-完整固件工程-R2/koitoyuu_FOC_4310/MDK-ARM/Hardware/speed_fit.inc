@@ -148,6 +148,37 @@ static void Fit_Health(uint32_t *w){
     w[8]=g_enc.timeout; w[9]=g_enc.glitch; w[10]=g_enc.losses; w[11]=g_enc.missed;
     __set_PRIMASK(mask);
 }
+/* Non-blocking acquisition test. No changes to PWM, encoder settings, PI or flash.
+ * A new token distinguishes repeated tests from a cached result. */
+static uint32_t enc_test_begin[13],enc_test_end[13],enc_test_token,enc_test_state;
+static void Fit_TestStart(float v){
+    if(!(v>=1 && v<=16777215.0f) || (float)(uint32_t)v!=v)return;
+    if(!Tune_Stopped())return;
+    enc_test_token=(uint32_t)v;
+    Fit_Health(enc_test_begin);
+    enc_test_state=1;
+}
+void Vofa_EncoderTestPoll(void){
+    if(enc_test_state!=1)return;
+    uint32_t elapsed=HAL_GetTick()-enc_test_begin[5];
+    if(elapsed<800u && Tune_Stopped())return;
+    Fit_Health(enc_test_end);
+    uint32_t ms=enc_test_end[5]-enc_test_begin[5];
+    uint32_t n=enc_test_end[6]-enc_test_begin[6];
+    uint8_t ok=ms>=800 && ms<=1200 && n>=19*ms && n<=21*ms &&
+        (enc_test_begin[4]&enc_test_end[4]&7u)==7u &&
+        enc_test_begin[7]<ENC_RES && enc_test_end[7]<ENC_RES &&
+        !enc_test_begin[11] && !enc_test_end[11] &&
+        enc_test_begin[8]==enc_test_end[8] && enc_test_begin[9]==enc_test_end[9] &&
+        enc_test_begin[10]==enc_test_end[10];
+    enc_test_state=ok?2u:3u;
+}
+static void Fit_TestReply(uint32_t *w){
+    const uint32_t *snap=w[2]==200u?enc_test_begin:enc_test_end;
+    w[3]=enc_test_token;
+    w[4]=snap[4] | (enc_test_state<<8);
+    memcpy(w+5,snap+5,7*sizeof(uint32_t));
+}
 static void Fit_CogStatus(uint32_t *w){
     w[3]=30400u;
     w[4]=Tune_Stopped() | (Cog_IsValid()?2u:0u) | (M0_Param.cog_en?4u:0u);
