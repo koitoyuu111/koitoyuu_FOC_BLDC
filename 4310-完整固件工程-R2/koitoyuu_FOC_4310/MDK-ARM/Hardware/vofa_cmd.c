@@ -161,7 +161,7 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
         !(M0_Param.Mode==Speed_Mode && !M0_Param.spd_en)) return;
     if (M0_Param.Mode==Position_Mode && (cmd_id==CMD_SPD_EN || cmd_id==CMD_OL_RPM)) return;
     if (cmd_id == 0xa0u) {
-        /* Never change mode, enable, or base speed. Explicit one-shot only. */
+        /* 仅显式触发一次，保持模式、使能状态和基础转速不变。 */
         if(v==0.0f){M0_Param.sweep_tick=0; M0_Param.sweep_stable=0;return;}
         if(v==23089.0f && !M0_Param.sweep_tick && M0_Param.sweep_stable>=5000u &&
            M0_Param.State==moto_Start && M0_Param.Mode==Speed_Mode && M0_Param.spd_en &&

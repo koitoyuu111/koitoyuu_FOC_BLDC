@@ -49,8 +49,7 @@ uint8_t Moto_Current_GetDamping(void)
 }
 
 /* 电角度低通：可变截止频率一阶低通，fc 正比于转速（ANG_LPF_K_PER_RPM） */
-#define ANG_LPF_EN          (1)         /*恢复为 1 —— 关它是错的 */
-/* 电角度低通开关（1 = 开，关掉会在高带宽下吃相位） */
+#define ANG_LPF_EN          (1)         /* 1 为启用，切换角度源后由首个有效角初始化 */
 #define ANG_LPF_K_PER_RPM   (5.864e-4f) /* = 16π·14/60·50µs */
 #define ANG_LPF_K_MIN       (0.002f)    /* 极低速下限（τ≈25ms） */
 #define ANG_LPF_K_MAX       (0.600f)    /* 高速上限（≈1000 rpm 以上） */
@@ -96,7 +95,6 @@ static float Moto_Angle_LPF(float th)
 #endif
 }
 
-
 /***********************************************************
 * @brief  斜坡限幅：把 cur 朝 tgt 推进一步（最多 step），返回新值
 ***********************************************************/
@@ -107,16 +105,11 @@ static float Cur_Slew(float cur, float tgt, float step)
     return cur;
 }
 
-
 /* @brief 单轴 PI（带积分抗饱和） */
 static float Cur_PI(float tgt, float fb, float kp, float ki, float* integ, float ulim)
 {
     return foc_pi(tgt - fb, kp, ki, integ, ulim);
 }
-
-
-
-
 
 /* @brief 只清 d/q 积分累加值（不清目标、不动 Ud/Uq） */
 void Moto_Current_ClearInteg(void)
@@ -124,7 +117,6 @@ void Moto_Current_ClearInteg(void)
     M0_Param.cur_i_d = 0.0f;
     M0_Param.cur_i_q = 0.0f;
 }
-
 
 /* @brief 清电流环内部状态（进模式 / 停机 / 换角度源时调） */
 void Moto_Current_Reset(void)
@@ -142,10 +134,7 @@ void Moto_Current_Reset(void)
     M0_Param.Ud = 0.0f;
     M0_Param.Uq = 0.0f;
 
-    /* |U| 也要一起清 —— 它在 Moto_Current_Loop() 里才更新，
-     * 停机后不刷的话 VOFA 上会一直留着上次的电压模长，
-     * 看着像"还有 10 V 在输出"。（CSV 上抓到过：停机后 Uq/Ud 都归 0，
-     * 但 ch7 还挂着 0.0301 不动。） */
+    /* 清除上次输出的电压幅值，避免停机遥测显示旧值。 */
     M0_Param.cur_umag = 0.0f;
 
     s_id_ref = 0.0f;
@@ -158,14 +147,12 @@ void Moto_Current_Reset(void)
     Moto_Angle_Reset();
 }
 
-
 /* @brief 把 Iq 斜坡的内部状态直接顶到指定值（加） */
 void Moto_Current_SetIqRef(float iq_a)
 {
     if (!(iq_a == iq_a)) { iq_a = 0.0f; }        /* NaN 保护 */
     s_iq_ref = iq_a;
 }
-
 
 /* 补偿和斜坡叠加后统一限制参考矢量，保留 d/q 方向。 */
 static void Cur_LimitReference(float* id, float* iq)
@@ -179,47 +166,17 @@ static void Cur_LimitReference(float* id, float* iq)
     }
 }
 
-void Moto_Current_Loop(void)
+/* 选择换相角。测速拟合和位置环的机械角补偿均不进入 Park 变换。 */
+static void Cur_SelectAngle(float Ts)
 {
-    const float Ts   = M0_Param.Ts;
-    const float ulim = M0_Param.DC * _SQRT3_div_3;      /* SVPWM 线性区上限 Vdc/√3 */
-    const float step = CUR_REF_SLEW_A_PER_S * Ts;
-
-    float id_ref;
-    float iq_ref;
-    float umag;
-    float k;
-
-    /* 在读取新样本后判定反馈时效，失效当拍停止，恢复后需重新启动。 */
-    Enc_Update();
-    if ((M0_Param.cur_ang_src == CUR_ANG_ENC) &&
-        ((M0_Param.calib_ok == 0u) || (Enc_IsHealthy() == 0u)))
-    {
-        g_stop_reason = 8u;
-        M0_Param.Id_tgt = 0.0f;
-        M0_Param.Iq_tgt = 0.0f;
-        M0_Param.spd_target_rpm = 0.0f;
-        Moto_Set_State(moto_Stop);
-        return;
-    }
-
-    /* ② 定角度 ---- */
     if (M0_Param.cur_ang_src == CUR_ANG_ENC)
     {
-        /* 有感：角度直接来自编码器
-         * 压掉 14 位编码器"跨码跳变"造成的台阶。详见 Moto_Angle_LPF 上面那段。
-         * ⚠ 关掉做 A/B：把 ANG_LPF_EN 改 0 重编译，对比的 wt 与 Id/Iq 噪声。 */
         M0_Param.wt = Moto_Angle_LPF(Moto_EncTheta());
 
         /* 顺带把电角速度也拨出来（VOFA 要看，以后切 SMO 也要用）。
          * 符号：n_real_rpm 是由编码器增量算的，而 enc_dir 正是
          * "编码器计数与电角度正方向同向"的意思 → 乘上它就对。 */
         M0_Param.w = (g_enc.rpm / 60.0f) * _2PI * M0_Param.Pole * M0_Param.enc_dir;
-
-        /*修：只有【力矩模式】显示"没有指令转速"。
-         * 再调本函数】的 —— 于是有感速度环的目标转速曲线（/ch0/ch11）
-         * 恒为 0，看着像"目标没发进去"。速度/位置环由各自的 PI 写这个值，
-         * 力矩模式才归零。 */
         if (M0_Param.Mode == Current_Mode)
         {
             M0_Param.n_cmd_rpm = 0.0f;
@@ -275,30 +232,29 @@ void Moto_Current_Loop(void)
 
         Moto_OpenLoop_Angle(Ts);
     }
+}
 
-    Moto_DSP(&M0_Param);
-
-    /* ---- ③b 电流测量野值限幅（加）----
-     * 拍间 |ΔI| 超过物理极限（Umax/L×Ts ≈ 0.26A）判为野值/极端瞬态 →
-     * 钳到上一拍 ±0.3A。作用：野值不再被 PI 放大成 ±8V 电压脉冲
-     * （之前 40s 内 412 次拍间跳变 → 饱和尖峰 631 点 → 电流波动大）。
-     * 正常跟随（斜坡 30A/s = 每拍 1.5mA）绝不受影响。 */
+/* 在 dq 坐标中限制采样突变。首拍建立历史，停机后重新建立。 */
+static void Cur_FilterFeedback(void)
+{
+    float lim = CUR_I_SLEW_A_PER_TICK;
+    if (s_feedback_valid != 0u)
     {
-        float lim = CUR_I_SLEW_A_PER_TICK;
-        if (s_feedback_valid != 0u)
-        {
-            float dd = M0_Param.Id - s_id_f;
-            if (dd >  lim) M0_Param.Id = s_id_f + lim;
-            if (dd < -lim) M0_Param.Id = s_id_f - lim;
-            dd = M0_Param.Iq - s_iq_f;
-            if (dd >  lim) M0_Param.Iq = s_iq_f + lim;
-            if (dd < -lim) M0_Param.Iq = s_iq_f - lim;
-        }
-        s_id_f = M0_Param.Id;  s_iq_f = M0_Param.Iq;
-        s_feedback_valid = 1u;
+        float dd = M0_Param.Id - s_id_f;
+        if (dd >  lim) M0_Param.Id = s_id_f + lim;
+        if (dd < -lim) M0_Param.Id = s_id_f - lim;
+        dd = M0_Param.Iq - s_iq_f;
+        if (dd >  lim) M0_Param.Iq = s_iq_f + lim;
+        if (dd < -lim) M0_Param.Iq = s_iq_f - lim;
     }
+    s_id_f = M0_Param.Id;  s_iq_f = M0_Param.Iq;
+    s_feedback_valid = 1u;
+}
 
-    /* ④ 目标电流（斜坡）---- */
+/* 速度模式由速度 PI 直接给定。位置、力矩和开环模式保留原电流斜率限制。 */
+static void Cur_RampReference(float step)
+{
+    float id_ref, iq_ref;
     id_ref = M0_Param.Id_tgt;
     iq_ref = M0_Param.Iq_tgt;
 
@@ -311,7 +267,6 @@ void Moto_Current_Loop(void)
         iq_ref = 0.0f;
     }
 
-    /* 22:30 已回滚到 11-10 的【直通】版本。 */
     if ((M0_Param.Mode == Speed_Mode) || (M0_Param.Mode == SL_Speed_Mode))
     {
         s_id_ref = id_ref;
@@ -322,8 +277,11 @@ void Moto_Current_Loop(void)
         s_id_ref = Cur_Slew(s_id_ref, id_ref, step);
         s_iq_ref = Cur_Slew(s_iq_ref, iq_ref, step);
     }
+}
 
-    /* 仅手动切换。过渡比例按控制拍计数，与测速纹波无关。 */
+/* 有效齿槽表由 Cog_Comp 查表。手动开关在 200 个电流拍内渐入、渐出。 */
+static void Cur_UpdateCogging(void)
+{
 #if COG_ENABLE
     if (M0_Param.cog_cal || M0_Param.cur_ang_src != CUR_ANG_ENC ||
         (M0_Param.Mode != Speed_Mode && M0_Param.Mode != Position_Mode &&
@@ -340,30 +298,26 @@ void Moto_Current_Loop(void)
         _myClamp(Cog_Comp(), -COG_MAX_COMP_A, COG_MAX_COMP_A) *
         ((float)s_cog_ticks * (1.0f / COG_RAMP_TICKS)) : 0.0f;
 #endif
+}
 
-    /* ---- ⑤ d/q 各一个 PI，算出要施加的电压（只算【误差项】）----
-     * q 轴的目标 = 斜坡后的值 + 齿槽前馈（前馈不走斜坡，见上）*/
-    id_ref = s_id_ref;
-    iq_ref = s_iq_ref;
+/* 仅平滑有感力矩模式的手动给定，不平滑反馈和齿槽前馈。 */
+static void Cur_ApplyDamping(float *id, float *iq)
+{
     if ((s_damping_enabled != 0u) && (M0_Param.Mode == Current_Mode) &&
         (M0_Param.cur_ang_src == CUR_ANG_ENC))
     {
         /* 20 kHz 下极点 0.70，时间常数约 140 µs。仅平滑手动给定，
          * 保留原 PI、反馈、齿槽前馈和矢量限幅。停机直接复位，无滤波尾流。 */
-        s_id_smooth += 0.30f * (id_ref - s_id_smooth);
-        s_iq_smooth += 0.30f * (iq_ref - s_iq_smooth);
-        id_ref = s_id_smooth;
-        iq_ref = s_iq_smooth;
+        s_id_smooth += 0.30f * (*id - s_id_smooth);
+        s_iq_smooth += 0.30f * (*iq - s_iq_smooth);
+        *id = s_id_smooth;
+        *iq = s_iq_smooth;
     }
-    iq_ref += M0_Param.cog_comp;
-    Cur_LimitReference(&id_ref, &iq_ref);
-    M0_Param.iq_applied_ref = iq_ref;
-    M0_Param.Ud = Cur_PI(id_ref, M0_Param.Id, M0_Param.cur_kp, M0_Param.cur_ki,
-                         &M0_Param.cur_i_d, ulim);
-    M0_Param.Uq = Cur_PI(iq_ref, M0_Param.Iq,
-                         M0_Param.cur_kp, M0_Param.cur_ki, &M0_Param.cur_i_q, ulim);
+}
 
-    /* ⑤b 解耦前馈 + 反电势前馈（仅保留转速相关项，不叠 Rs·i_ref 以免与极点零点对消 PI 重复引入超调零点）---- */
+/* 电压前馈使用限幅后的电流参考，补偿交叉耦合和反电势。 */
+static void Cur_FeedForward(float id_ref, float iq_ref)
+{
 #if CUR_FF_ENABLE
     {
         const float we  = M0_Param.w;               /* 电角速度 rad/s */
@@ -371,38 +325,32 @@ void Moto_Current_Loop(void)
         M0_Param.Uq += we * (M0_Param.Ls * idr + MOTOR_PSI_F);
         M0_Param.Ud += -CUR_FF_DECOUPLE_SIGN * we * M0_Param.Ls * iqr;
     }
+#else
+    (void)id_ref;
+    (void)iq_ref;
 #endif
+}
 
-    /* 限【矢量模长】而不是分别限两个轴：
-     * 分别限的话两轴可以同时顶到 Vdc/√3，合成矢量模长能到 √2 倍（≈1.41×），
-     * 直接冲出 SVPWM 线性区 → 波形削顶、电流失控。 */
+/* 对 PI 与前馈的总输出做圆形限幅，把饱和电压差反算回两轴积分器。 */
+static void Cur_LimitVoltage(float ulim)
+{
+    float umag, k;
     umag = sqrtf((M0_Param.Ud * M0_Param.Ud) + (M0_Param.Uq * M0_Param.Uq));
     if (umag > ulim)
     {
         k = ulim / umag;
-        /* 抗积分回灌（back-calculation，加）：
-         * 电压饱和时 PI+前馈的总输出被砍，误差还在 → 积分器继续涨 → 深饱和，
-         * 退饱和瞬间反冲。这里把【限幅砍掉的电压差】按 CUR_AW_BACK 比例
-         * 从积分器里扣回来（V→V 同量纲），让积分器紧跟限幅后的真实输出。
-         * 电压饱和（高速）时这就是电流环还能"稳住"的关键。 */
         M0_Param.cur_i_d += (M0_Param.Ud * k - M0_Param.Ud) * CUR_AW_BACK;
         M0_Param.cur_i_q += (M0_Param.Uq * k - M0_Param.Uq) * CUR_AW_BACK;
         M0_Param.Ud *= k;
         M0_Param.Uq *= k;
         umag = ulim;                            /* 限幅后的真实值 */
     }
-
-    /* 存"真正加到电机上的电压模长"给 VOFA 整定组看（ch7）。
-     * 它跟着 ulim（= Vdc/√3）跑，ch7 顶到 13.86 V 就是顶到 SVPWM 线性区上限了 ——
-     * 这时候再加 Kp/Ki 都没用，得降目标电流或者升母线电压。 */
     M0_Param.cur_umag = umag;
+}
 
-    /* ⑥ 调制输出 + 自适应过采样 ---- */
-    Moto_upDate(&M0_Param);
-    if (s_trace_state == TRACE_ARMED || s_trace_state == TRACE_ACTIVE)
-        Trace_Sample(id_ref, iq_ref);
-
-    /* ⑥b SMO+PLL 观测器（接入，只观测不闭环）---- */
+/* 用上拍电压更新观测器。0x5C 请求的偏置试验只在观测器开启时累计。 */
+static void Cur_UpdateObserver(float Ts)
+{
     if (M0_Param.smo_en != 0u)
     {
         SMO_Update(s_u_al_prev, s_u_be_prev,
@@ -426,10 +374,54 @@ void Moto_Current_Loop(void)
             }
         }
     }
-
-    /* ⑦ 上报：已挪到 Moto_Handler 末尾统一做 ---- */
 }
 
+/* 电流环唯一入口，每个有效控制拍执行一次。保护失败时禁止继续调制。 */
+void Moto_Current_Loop(void)
+{
+    const float Ts = M0_Param.Ts;
+    const float ulim = M0_Param.DC * _SQRT3_div_3;
+    const float step = CUR_REF_SLEW_A_PER_S * Ts;
+    float id_ref, iq_ref;
+
+    /* 在读取新样本后判定反馈时效，失效当拍停止，恢复后需重新启动。 */
+    Enc_Update();
+    if ((M0_Param.cur_ang_src == CUR_ANG_ENC) &&
+        ((M0_Param.calib_ok == 0u) || (Enc_IsHealthy() == 0u)))
+    {
+        g_stop_reason = 8u;
+        M0_Param.Id_tgt = 0.0f;
+        M0_Param.Iq_tgt = 0.0f;
+        M0_Param.spd_target_rpm = 0.0f;
+        Moto_Set_State(moto_Stop);
+        return;
+    }
+
+    Cur_SelectAngle(Ts);
+    Moto_DSP(&M0_Param);
+    Cur_FilterFeedback();
+
+    Cur_RampReference(step);
+    Cur_UpdateCogging();
+    id_ref = s_id_ref;
+    iq_ref = s_iq_ref;
+    Cur_ApplyDamping(&id_ref, &iq_ref);
+    iq_ref += M0_Param.cog_comp;
+    Cur_LimitReference(&id_ref, &iq_ref);
+    M0_Param.iq_applied_ref = iq_ref;
+
+    M0_Param.Ud = Cur_PI(id_ref, M0_Param.Id, M0_Param.cur_kp, M0_Param.cur_ki,
+                         &M0_Param.cur_i_d, ulim);
+    M0_Param.Uq = Cur_PI(iq_ref, M0_Param.Iq,
+                         M0_Param.cur_kp, M0_Param.cur_ki, &M0_Param.cur_i_q, ulim);
+    Cur_FeedForward(id_ref, iq_ref);
+    Cur_LimitVoltage(ulim);
+    Moto_upDate(&M0_Param);
+
+    /* 更新 PWM 后才取样，冻结记录包含本拍实际施加的电流参考。 */
+    Trace_OnControlTick(id_ref, iq_ref);
+    Cur_UpdateObserver(Ts);
+}
 
 uint8_t Moto_CurrentOffsetReady(void)
 {

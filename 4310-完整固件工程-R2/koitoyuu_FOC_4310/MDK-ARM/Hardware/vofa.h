@@ -71,7 +71,7 @@ enum VOFA_CmdId
     CMD_IQ_TGT          = 0x21,     /* Iq 目标 A */
 
     CMD_ENC_EN          = 0x30,     /* 编码器使能 >=0.5 开 */
-    CMD_VOFA_GRP        = 0x31,     /* 显示组 0=VF 1=IF 2=电流 3=速度 4=位置 5=无感 6=校准 7=齿槽 8=参数辨识 9=齿槽对照 10=编码器诊断 */
+    CMD_VOFA_GRP        = 0x31,     /* 显示组 0=VF 1=IF 2=电流 3=速度 4=位置 5=无感 6=校准 7=齿槽 8=参数辨识 9=齿槽对照 10=编码器诊断 11=位置诊断 */
     CMD_SPD_EN          = 0x32,     /* 速度外环开关 */
     CMD_ENC_WIN         = 0x33,     /* 转速低通截止 Hz */
     CMD_ANG_KP          = 0x34,     /* 角度环 P: rpm/rad */
@@ -95,7 +95,7 @@ enum VOFA_CmdId
     CMD_CALIB_AUTO      = 0x54,     /* 一键全自动标定 */
     CMD_SET_THETA_OFF   = 0x56,     /* 电角度零点 rad */
     CMD_POS_TGT         = 0x57,     /* 位置目标 rad */
-    CMD_POS_EN          = 0x58,     /* 位置环使能 */
+    CMD_POS_EN          = 0x58,     /* 切换位置/速度模式，启动另发 0x01 */
     CMD_POS_KP          = 0x59,     /* 位置环 P: rpm/rad */
     CMD_POS_VMAX        = 0x5A,     /* 位置环限速 rpm */
     CMD_SMO_EN          = 0x5B,     /* SMO 观测器开关 */
@@ -122,8 +122,9 @@ enum VOFA_CmdId
     CMD_HW_QUERY        = 0x6F,     /* 只读硬件状态，不切组，不清锁存 */
     CMD_DRIVER_REINIT   = 0x75,     /* 仅停机、无急停且参数为 1 时受控重初始化（绝不自启动电机） */
     CMD_TRACE_ARM       = 0x76,     /* 1 等待有感电流目标变化，0 取消 */
-    CMD_TRACE_READ      = 0x77,     /* USB read-only */
-    /* 0xB0..BF encoder RAM, 0x7E/7F control/save, 0xC0 cog RAM. 0xC1 encoder test. 0x77 pages 194..201 */
+    CMD_TRACE_READ      = 0x77,     /* 仅通过 USB 读取 */
+    /* 0xB0～BF 暂存编码器系数，0x7E/7F 控制与保存，0xC0 调齿槽，0xC1 自检。
+ * 0xD0～D6 设置位置参数与目标，0x77 的 194～202 页返回扩展诊断。 */
     CMD_EMERGENCY       = VOFA_ESTOP_ID      /* 急停 */
 };
 

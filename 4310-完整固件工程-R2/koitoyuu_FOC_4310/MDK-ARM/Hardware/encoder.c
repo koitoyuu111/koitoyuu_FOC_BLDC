@@ -326,8 +326,7 @@ static void Fit_ResetHistory(void)
     g_enc.fit_x1 = g_enc.fit_x2 = g_enc.fit_y1 = g_enc.fit_y2 = 0.0f;
 }
 
-/* Differentiate the fitted angle with the same linear six-sample estimator.
- * No trigonometry or table construction in the ADC interrupt. */
+/* 对拟合角误差采用与原测速相同的六点差分，ADC 中断只查表和滤波。 */
 static void Fit_Update(void)
 {
     uint32_t code = g_enc.fit_dir < 0 ? ((0u - g_enc.raw) & (ENC_RES-1u)) : g_enc.raw;

@@ -1,5 +1,4 @@
-/* 4310 App 3.4.0. Included by vofa_cmd.c, foreground only. No target, mode,
- * enable command or calibration record belongs to the tuning flash bank. */
+/* 此文件由 vofa_cmd.c 在主循环侧包含。调参页不存运动目标、模式、使能命令或标定记录。 */
 #include <string.h>
 #define TUNE_VERSION 30100u
 #define TUNE_N 31u
@@ -17,7 +16,7 @@ typedef struct {
 typedef char TuneSizeCheck[(sizeof(TuneRecord)==144u)?1:-1];
 
 static float tune_lpf, tune_flux, tune_kt, tune_cur_fre, tune_view[TUNE_TOTAL], tune_stage[TUNE_N];
-/* v3.0 stored 29 floats, with CRC and seal eight bytes earlier. */
+/* 3.0 版保存 29 个浮点数，校验和提交标志的位置提前 8 字节。 */
 typedef struct {
     uint32_t magic, version, seq;
     float values[29];
@@ -79,7 +78,7 @@ static uint8_t Tune_Valid(const float *v)
 
 static void Tune_Apply(const float *v)
 {
-    /* Called before PWM start or after confirmed stop. */
+    /* 只在启动 PWM 之前或确认停机后应用。 */
 #define RW(i,key,lo,hi,flag) key = v[i];
 #define RO(i,key)
 #include "tune.def"
@@ -135,7 +134,7 @@ static uint8_t Tune_Check(const TuneRecord *r)
     return r->magic==TUNE_MAGIC && r->version==TUNE_VERSION &&
         r->seal==~r->seq && r->crc==Tune_Crc(r,sizeof(*r)-8) && Tune_Valid(r->values);
 }
-/* Decode to RAM only. Never erase a valid old page during boot. */
+/* 仅解码到 RAM，上电不擦除旧参数页。 */
 static uint8_t Tune_Decode(const TuneRecord *page, float *values)
 {
     TuneRecord30 old;
@@ -148,9 +147,9 @@ static uint8_t Tune_Decode(const TuneRecord *page, float *values)
     if (old.magic!=TUNE_MAGIC || old.seal!=~old.seq ||
         old.crc!=Tune_Crc(&old,sizeof(old)-8)) return 0;
     memcpy(values,old.values,sizeof(old.values));
-    /* Old current limit was 0.8 A. Validate before using Ls as a divisor. */
+    /* 旧版电流限幅为 0.8 A。以 Ls 为除数前先检查有效范围。 */
     values[29]=CUR_BW_DEF_HZ;
-    values[30]=1.0f; /* legacy speed PI used the full proportional setpoint */
+    values[30]=1.0f; /* 旧版速度 PI 对设定值使用完整比例增益 */
     if (!Tune_Valid(values) || values[4]>0.8f) return 0;
     values[29]=_myClamp(values[0]/(_2PI*values[28]),CUR_BW_MIN_HZ,CUR_BW_MAX_HZ);
     return 1;
@@ -217,8 +216,8 @@ static void Reply_Words(uint32_t *f)
     (void)CommUsb_Tx(msg,n);
 }
 
-/* 0x70 requests a page of five IEEE-754 words. Page zero latches a snapshot.
- * 127 is a staging barrier. Status and parameter responses use separate types. */
+/* 0x70 每页读取五个浮点位模式，第 0 页锁定快照。
+ * 第 127 页查询暂存事务，参数应答与状态应答使用不同的类型编号。 */
 static void Tune_Reply(uint32_t request)
 {
     uint32_t f[13]={0}, i, pos=(request&127u)*5u;
@@ -233,7 +232,7 @@ static void Tune_Reply(uint32_t request)
     f[0]=request>>7;
     f[1]=254;
     f[2]=request&127u;
-    f[3]=30500u;  /* App version. Flash layout stays 30100. */
+    f[3]=30501u;  /* 应用版本号，Flash 记录版本保持 30100 */
     f[4]=tune_flags | ((uint32_t)tune_code<<8) | ((uint32_t)tune_tx<<16);
     f[5]=tune_seq;
     f[6]=TUNE_TOTAL;
@@ -275,7 +274,7 @@ static uint8_t Tune_Dispatch(uint8_t id,float val)
     if (!tx || tune_base!=Tune_Tag(current) || (tx==1 && id!=0x72) || (tx==2 && id!=0x74)) return 1;
     if (arg!=(Tune_Tag(tune_stage)^(tx==2?0x4310a5u:0u))) return 1;
     tune_code=3;
-    /* Slots 25 and 26 retain their wire positions but no longer drive the PI. */
+    /* 保留第 25、26 号槽位以兼容旧格式，速度 PI 已停用低速倍率。 */
     if (!Tune_Valid(tune_stage) || tune_stage[25]!=current[25] ||
         tune_stage[26]!=current[26]) return 1;
     tune_code=1;

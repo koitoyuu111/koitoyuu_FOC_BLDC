@@ -1,5 +1,5 @@
-/* Foreground only. Signed angle error in degrees = sum Re(Cn * exp(i*n*theta)).
- * Separate from commutation. V1 slots remain readable and are never rewritten on load. */
+/* 主循环计算有符号角误差（度），各阶贡献为复系数乘 exp(i·n·θ) 的实部。
+ * 不参与换相。兼容旧记录，读取时不回写 Flash。 */
 #define FIT_MAGIC 0x33464954u
 #define FIT_A 59u
 #define FIT_B 60u
@@ -95,7 +95,7 @@ static void Fit_Apply(const float *c,int dir){
     memcpy(fit_ram,c,sizeof(fit_ram));
     for(k=0;k<FIT_COUNT;k++)if(c[k]!=0)any=1;
     if(!any)return;
-    /* Build in foreground with readers off. 1024 samples, no sin/cos in the ISR. */
+    /* 暂停补偿读取后在主循环构建 1024 点表，中断不计算三角函数。 */
     for(j=0;j<ENC_FIT_N;j++){
         float t=(float)j*(_2PI/ENC_FIT_N);
         float err=0;
@@ -138,19 +138,19 @@ static uint8_t Fit_Save(void){
     fit_page=p;fit_seq=r.seq;return 1;
 }
 static uint32_t Fit_Tag(const float *c){return Tune_Crc(c,sizeof(fit_ram))&TUNE_MASK;}
-/* Read-only self-test snapshots. Counters advance only on accepted DMA samples. */
+/* 自检快照只读，只有通过校验的 DMA 样本才增加有效采样计数。 */
 static void Fit_Health(uint32_t *w){
     uint32_t mask=__get_PRIMASK();
     uint32_t stopped=Tune_Stopped();
     __disable_irq();
-    w[3]=30500u;
+    w[3]=30501u;
     w[4]=stopped | (g_enc.en?2u:0u) | (Enc_IsHealthy()?4u:0u);
     w[5]=HAL_GetTick(); w[6]=g_enc.accepted; w[7]=g_enc.raw;
     w[8]=g_enc.timeout; w[9]=g_enc.glitch; w[10]=g_enc.losses; w[11]=g_enc.missed;
     __set_PRIMASK(mask);
 }
-/* Non-blocking acquisition test. No changes to PWM, encoder settings, PI or flash.
- * A new token distinguishes repeated tests from a cached result. */
+/* 非阻塞采集自检，不改变 PWM、编码器配置、PI 或 Flash。
+ * 用独立序号区分本次测试与旧快照。 */
 static uint32_t enc_test_begin[13],enc_test_end[13],enc_test_token,enc_test_state;
 static void Fit_TestStart(float v){
     if(!(v>=1 && v<=16777215.0f) || (float)(uint32_t)v!=v)return;
@@ -181,7 +181,7 @@ static void Fit_TestReply(uint32_t *w){
     memcpy(w+5,snap+5,7*sizeof(uint32_t));
 }
 static void Fit_CogStatus(uint32_t *w){
-    w[3]=30500u;
+    w[3]=30501u;
     w[4]=Tune_Stopped() | (Cog_IsValid()?2u:0u) | (M0_Param.cog_en?4u:0u);
     w[5]=M0_Param.cog_permille;
     w[6]=M0_Param.cog_delay_us;
@@ -200,7 +200,7 @@ static void Fit_CogSet(float v){
     M0_Param.cog_delay_us=packed%1024u;
 }
 static void Fit_Status(uint32_t *w){
-    w[3]=30500u;
+    w[3]=30501u;
     w[4]=(Tune_Stopped()?1u:0u)|(g_enc.fit_ready?2u:0u)|(g_enc.fit_on?4u:0u)|
          (fit_page?8u:0u)|(Fit_Match()?16u:0u)|(M0_Param.enc_dir<0?32u:0u)|
          (M0_Param.calib_ok?64u:0u)|(g_enc.fit_dir==M0_Param.enc_dir?128u:0u);

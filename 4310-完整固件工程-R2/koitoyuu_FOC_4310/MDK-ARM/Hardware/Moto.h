@@ -241,7 +241,7 @@ static inline float ADC_To_Ampere(float offset, uint32_t raw)
 #define VOFA_GRP_CALIB          (6u)    /* 校准模式：theta_off/enc_dir/有效/结果/机械角/命令角/角差/Id/Iq/Kp/模式 */
 #define VOFA_GRP_COG            (7u)    /* 齿槽标定：状态/坏bin/实时电流/峰值/补偿/bin/已采/表项/角误差/转速/Iq/垫底 */
 #define VOFA_GRP_SERVO          (11u)
-#define POS_LIMIT_DEG           (5760.0f) /* +/-16 turns per enable */
+#define POS_LIMIT_DEG           (5760.0f) /* 每次使能的多圈目标范围为正负 16 圈 */
 #define VOFA_GRP_ENCFIT         (10u)
 #define VOFA_GRP_COMPARE        (9u)    /* 齿槽对照与编码器阶次分析 */
 #define VOFA_GRP_IDENTIFY       (8u)    /* 参数辨识：阶段/结果/Id/Iq/Ud/Uq/Rs/Ls(mH)/V1/V2/稳态基准/电感计数 */
@@ -357,8 +357,14 @@ struct Moto_Param
     __IO uint8_t  smo_cal_on;       /* 零偏校准进行中 */
 
     struct {
-        __IO float request, ff, goal, ref, meas, velocity, accel;
-        __IO uint8_t pending, phase, auto_run, s_curve, fit;
+        __IO float request;             /* pending=1 时为弧度，其余位置命令为度 */
+        __IO float ff;                  /* 速度前馈比例，0～1 */
+        __IO float goal, ref, meas;     /* 终点、轨迹、滤波反馈，多圈连续角度（度） */
+        __IO float velocity, accel;      /* 规划速度 RPM，规划加速度 RPM/s */
+        __IO uint8_t pending;           /* 0 无，1 单圈，2 绝对，3 相对，4 三次往返 */
+        __IO uint8_t phase;             /* 0 停，1～3 运动，4 整定，5 到位，11～14 保护 */
+        __IO uint8_t auto_run, s_curve; /* 往返运行标志、32 拍速度平滑开关 */
+        __IO uint8_t fit;               /* 位 0 修正测速，位 1 修正机械角 */
     } servo;
     __IO float    pos_tgt;          /* 位置目标机械角 rad */
     __IO float    pos_ref;          /* 斜坡后目标角 rad */
@@ -367,7 +373,7 @@ struct Moto_Param
     __IO float    pos_err;          /* 位置误差 rad */
 
 
-    __IO uint16_t cog_permille, cog_delay_us; /* stopped-only, RAM */
+    __IO uint16_t cog_permille, cog_delay_us; /* 仅停机可改，存于 RAM */
     __IO int32_t cog_friction_ua;
     __IO uint8_t cog_friction_valid;
     __IO uint8_t  cog_en;           /* 1 = 齿槽前馈开 */
@@ -386,7 +392,7 @@ struct Moto_Param
     uint32_t      ADC_raw_Ic;       /* C 相原始码值 */
 
     /**** 开环状态 ****/
-    __IO uint8_t ol_stage;          /* enum OL_Stage */
+    __IO uint8_t ol_stage;          /* 开环阶段，取值见 OL_Stage */
     __IO float   ol_theta;          /* 开环电角度 rad */
     __IO float   ol_w;              /* 开环电角速度 rad/s */
     __IO float   if_iq;             /* I/F 强拖 q 轴电流 A */

@@ -127,7 +127,7 @@ uint8_t Cog_TakeSaveFlag(void)
  *  运行时查表：21 位机械角 → bin 中心对齐保形三次插值 → 补偿电流 A
  *  在 20 kHz 电流环 ISR 中调用，无整表循环。
  * ==========================================================================*/
-/* Monotone Hermite slopes use the shorter secant. Do not amplify quantized peaks. */
+/* 单调三次插值使用较小的割线斜率，避免放大齿槽表中的量化峰值。 */
 static float Cog_Slope(float a,float b)
 {
     if (a*b<=0.0f) return 0.0f;
@@ -648,7 +648,7 @@ void Cog_AutoPoll(void)
             {
                 float mf = (float)g_mean_f[i] * COG_MEAN_LSB_A;
                 float mr = g_acc[i] / (float)g_cnt[i];
-                friction += 0.5f * (mf - mr); /* odd component is diagnostic only */
+                friction += 0.5f * (mf - mr); /* 正反向奇分量仅用于诊断 */
                 g_acc[i] = 0.5f * (mf + mr);
                 Cog_BitSet(g_has_f, i);         /* 复用位图标记"正反均有效" */
             }

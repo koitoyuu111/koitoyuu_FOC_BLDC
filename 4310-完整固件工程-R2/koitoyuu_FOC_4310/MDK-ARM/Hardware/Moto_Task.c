@@ -5,7 +5,7 @@
  *  各环的实现按功能分在：
  *      moto_current.c   电流环 + 零点校准 + 电角度低通
  *      moto_speed.c     速度环（PI 内核 + 外环）
- *      moto_pos.c       位置环（梯形规划 + P + 速度 PI + 电流环）
+ *      moto_pos.c       位置环（梯形或 S 曲线、前馈、跟随保护、往返试验）
  *      moto_openloop.c  V/F 开环 + I/F 强拖
  *      moto_sl.c        无感速度环（IF → SMO 闭环 + 自动切换）
  *      encoder.c        编码器（读角 / 测速 / 角度换算）

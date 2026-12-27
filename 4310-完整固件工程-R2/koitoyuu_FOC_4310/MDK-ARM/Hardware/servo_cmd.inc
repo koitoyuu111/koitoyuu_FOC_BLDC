@@ -1,5 +1,5 @@
-/* Position configuration is RAM only (page 202). 0x57 retains legacy units.
- * Multi-turn and relative commands cannot arm a stopped drive. */
+/* 第 202 页回读位置参数。前馈、曲线和补偿位仅保存在 RAM。
+ * 0x57 保留旧单位规则，绝对多圈和相对目标不能在停机时预装。 */
 static void Servo_Status(uint32_t *w)
 {
     uint32_t mask = __get_PRIMASK();

@@ -474,7 +474,7 @@ void Moto_Init(void)
     /**** 1. 填电机参数 ****/
     M0_Param.DC   = M_4310_DC;
     M0_Param.Rs   = M_4310_Rs;
-    M0_Param.Ls   = M_4310_Ls;   /* 10-15 补：Ls 之前只在 SMO 用，现在全链路统一 */
+    M0_Param.Ls   = M_4310_Ls;   /* 电流 PI、解耦与观测器共用相电感 */
     M0_Param.Pole = M_4310_Pole;
     M0_Param.Ts   = 1.0f / Cur_Loop_Fre;    // 50 us
     M0_Param.ARR  = M_ARR;                  // 4249
@@ -519,7 +519,7 @@ void Moto_Init(void)
     M0_Param.cur_umag   = 0.0f;
     M0_Param.cur_ang_src= CUR_ANG_ENC;
 
-    /* 速度环（10-08 加）：方案一优化参数（10kHz / 2-DOF PI / 平滑低速倍率） */
+    /* 速度环默认值，启动时允许由有效调参页覆盖 */
     M0_Param.spd_en     = 0u;
     M0_Param.spd_kp     = SPD_KP_DEF;
     M0_Param.spd_ki     = SPD_KI_DEF;
@@ -529,16 +529,14 @@ void Moto_Init(void)
     M0_Param.spd_target_rpm = 0.0f;
     M0_Param.spd_iq_max = SPD_IQ_MAX_A;
 
-    /* SMO 观测器（10-20）：默认值**只在这里**给。
-     * 只要切一次模式又被强制打开；顺带还把 0x5C 标出来的零偏抹掉。 */
+    /* 上电初始化观测器，切模式时保留已标定的观测偏置。 */
     M0_Param.smo_en       = 1u;      /* 只观测不闭环，0x5B 可关 */
     M0_Param.smo_zero_off = 0.0f;
     M0_Param.smo_cal_on   = 0u;
     M0_Param.smo_cal_cnt  = 0u;
     M0_Param.smo_cal_sum  = 0.0f;
 
-    /* 角度环（10-08 加，仿 QDrive LowSpeedCtrl）：上电就开，低速自动接管。
-     * ang_tgt 初值设成 0，第一拍就会被"跟随实测角"那条路填成有效值。 */
+    /* 速度模式的低速角度辅助，与独立位置环分开配置。 */
     M0_Param.ang_en      = ANG_EN_DEF;
     M0_Param.ang_tgt     = 0.0f;
     M0_Param.ang_kp      = ANG_KP_DEF;
@@ -548,14 +546,14 @@ void Moto_Init(void)
     M0_Param.spd_ref     = 0.0f;
     M0_Param.ang_on      = 0u;
 
-    /* 位置环（10-11 加）：默认关，参数独立（不借角度环的） */
+    /* 独立位置模式使用自己的增益、限速与加速度 */
     M0_Param.pos_tgt  = 0.0f;
     M0_Param.pos_ref  = 0.0f;
     M0_Param.pos_kp   = POS_KP_DEF;
     M0_Param.pos_vmax = POS_VMAX_DEF;
     M0_Param.pos_err  = 0.0f;
 
-    /* 齿槽前馈（10-08 加）：默认关，标定后手动开；
+    /* 齿槽前馈默认关闭，需有效标定表并手动开启。
      * 表本身在 Calib_Load() 里从 Flash 读进来（读不到就保持无效）。 */
     M0_Param.cog_permille=1000;
     M0_Param.cog_delay_us=(uint16_t)(COG_COMP_DELAY_S*1e6f+0.5f);
@@ -583,7 +581,7 @@ void Moto_Init(void)
      * 恒 0，PI 打满 ±spd_iq_max 狂摆、电机不转。
      * 放回这里才是它的家（幂等，重复调无害）。 */
     Enc_Init();
-    /* Initialize the observer before PWM starts, outside the 20 kHz ISR. */
+    /* PWM 启动前在主循环初始化观测器，避免占用 20 kHz 中断。 */
     SMO_Init();
     SMO_SetParams(M0_Param.Rs, M0_Param.Ls);
     Tune_Load();
@@ -797,7 +795,7 @@ void Moto_VOFA_BuildFrame(float *ch)
         ch[11] = M0_Param.cog_hold_iq;      /* 标定期间 Iq 垫底 A */
         break;
 
-    /* ── 组8：参数辨识模式（0x5D 在线 Rs/Ls/编码器辨识）── */
+    /* 组 11 使用连续多圈角度（度），组 4 继续按单圈弧度上报。 */
     case VOFA_GRP_SERVO:
         ch[0] = M0_Param.servo.goal;
         ch[1] = M0_Param.servo.ref;

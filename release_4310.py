@@ -1,4 +1,5 @@
 """Local release from a committed firmware/4310 tree. No device access or network."""
+from manual import publish_docs
 import argparse
 import hashlib
 import io
@@ -21,10 +22,28 @@ def git(*args):
     return subprocess.check_output(["git", *args], cwd=ROOT)
 
 
-def check_tree():
+def local_keil_view(entry):
+    # 仅容许未暂存的换行、工程树展开和本机 CPU 显示选项。发布仍使用提交内容。
+    prefix = f"{FW}/koitoyuu_FOC_4310/MDK-ARM/koitoyuu_FOC_4310."
+    for suffix in ("uvprojx", "uvoptx"):
+        path = prefix + suffix
+        if entry == b" M " + path.encode():
+            def normalize(content):
+                content = content.replace(b"\r\n", b"\n")
+                if suffix == "uvoptx":
+                    content = content.replace(b"<tvExp>1</tvExp>", b"<tvExp>0</tvExp>")
+                    content = content.replace(b"<CpuCode>18</CpuCode>", b"<CpuCode>0</CpuCode>")
+                return content
+            return normalize((ROOT/path).read_bytes()) == normalize(git("show", "HEAD:"+path))
+    return False
+
+
+def check_tree(allow_view=False):
     if git("branch", "--show-current").strip() != b"firmware/4310":
         sys.exit("Check out firmware/4310 first.")
-    if git("status", "--porcelain", "--", FW, "tests", "release_4310.py", "release_4310.cmd"):
+    entries = git("status", "--porcelain", "-z", "--", FW, "tests",
+                  "release_4310.py", "release_4310.cmd", "manual.py").split(b"\0")
+    if any(e and not (allow_view and local_keil_view(e)) for e in entries):
         sys.exit("Commit firmware, scripts and tests before packaging.")
     return git("rev-parse", "HEAD").decode().strip()
 
@@ -58,8 +77,9 @@ def retire(stale):
 def main():
     cli = argparse.ArgumentParser()
     cli.add_argument("--uv4", type=Path)
+    cli.add_argument("--local-keil-view", action="store_true", help="Use committed Keil files despite local view preferences")
     args = cli.parse_args()
-    commit = check_tree()
+    commit = check_tree(args.local_keil_view)
     print("Building firmware/4310", commit, flush=True)
     archive = git("archive", "--format=zip", commit, FW, "tests")
     OUT.mkdir(exist_ok=True, parents=True)
@@ -89,6 +109,9 @@ def main():
         tune = project/"koitoyuu_FOC_4310/MDK-ARM/Hardware/tune.inc"
         version = int(re.search(r"f\[3\]\s*=\s*(\d+)u", tune.read_text("utf8"))[1])
         release = f"{version//10000}.{version//100%100}.{version%100}"
+        guides = publish_docs(project, stage, release, {
+            "固件使用手册": "README.md", "固件代码结构": "固件代码结构.md", "固件更新记录": "固件更新记录.md",
+        })
         folder = "koitoyuu_24V_4310_" + release
         filename = folder + ".zip"
         stale = previous_packages(OUT, {filename})
@@ -104,7 +127,8 @@ def main():
                 package.writestr(folder + "/" + name.removeprefix(FW + "/"), source.read(name))
             for name in (*IMAGES, "HEX-SHA256.txt"):
                 package.write(project/name, folder+"/"+name)
-            package.write(stage/"VERSION.txt", folder+"/VERSION.txt")
+            for name in ("VERSION.txt", *guides):
+                package.write(stage/name, folder+"/"+name)
         with ZipFile(stage/filename) as package:
             if package.testzip() or any(package.read(folder+"/"+n) != (stage/n).read_bytes() for n in IMAGES):
                 raise ValueError("Release archive verification failed")
@@ -112,9 +136,9 @@ def main():
         extracted = work / "verify" / folder
         subprocess.run([sys.executable, "-X", "utf8", "tests/run.py", "--firmware-only"],
                        cwd=extracted, check=True)
-        names = (*IMAGES, filename, "VERSION.txt")
+        names = (*IMAGES, filename, "VERSION.txt", *guides)
         (stage/"SHA256SUMS.txt").write_text("".join(f"{digest(stage/n)}  {n}\n" for n in names), encoding="utf8")
-        if check_tree() != commit:
+        if check_tree(args.local_keil_view) != commit:
             sys.exit("Branch changed during build. Release cancelled.")
         for name in (*names, "SHA256SUMS.txt"):
             # Write beside the destination to inherit its normal Windows ACL.

@@ -1,6 +1,5 @@
-/* Included once from moto_current.c. Single shot, 6 KiB static payload.
- * Commands run in foreground, ADC ISR may preempt them but never vice versa.
- * Publish IDLE before changing indices. READY freezes the ring for readout. */
+/* 仅由电流环包含。单次捕获静态占用 6 KiB，主循环改索引前先置空闲。
+ * ADC 中断可以抢占主循环，记录就绪后冻结环形缓冲，供分包读取。 */
 #include "moto_trace.h"
 #include <string.h>
 static volatile uint8_t s_trace_state;
@@ -55,13 +54,12 @@ static void Trace_Sample(float d, float q)
     else if (++trace_count == TRACE_LEN) s_trace_state = TRACE_READY;
 }
 
-/* Page 0 is live status. Data pages use a frozen sequence and raw IEEE words. */
+/* 第 0 页报告捕获状态，数据页返回冻结序列中的原始浮点位模式。 */
 uint8_t Trace_Page(uint32_t page, uint32_t *w)
 {
     uint32_t state = s_trace_state;
     w[3] = trace_gen;
-    /* Page 193 reports live switches even while page 0 describes a frozen shot.
-     * A status read must never disarm or invalidate the capture. */
+    /* 第 193 页只读实时开关，即使第 0 页已冻结也不改变捕获状态。 */
     if (page == TRACE_LEN + 1u)
     {
         w[4] = state;
@@ -93,4 +91,11 @@ uint8_t Trace_Page(uint32_t page, uint32_t *w)
         }
     }
     return 1u;
+}
+
+/* 未触发和已冻结时都不改写缓冲。由电流环调用，每拍最多写入一个样本。 */
+static inline void Trace_OnControlTick(float id_ref, float iq_ref)
+{
+    if (s_trace_state == TRACE_ARMED || s_trace_state == TRACE_ACTIVE)
+        Trace_Sample(id_ref, iq_ref);
 }
