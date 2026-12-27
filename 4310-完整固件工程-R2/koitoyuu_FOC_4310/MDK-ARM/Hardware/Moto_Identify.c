@@ -1,3 +1,17 @@
+/*============================================================================
+ * 文件    Moto_Identify.c    相电阻、相电感与编码器对齐
+ * 入口    Moto_Identify_Step()
+ * 由 0x5D 启动。辨识运行时施加电压，参数在各阶段更新到 RAM。
+ * 成功不自动写入 Flash。失败或中止不能推断此前阶段的参数已回滚。
+ *
+ * 函数索引
+ *   Moto_Identify_Start()            进入辨识模式并初始化工作点和计数器
+ *   Moto_Identify_Step()             推进电阻、电感、编码器对齐及结束阶段
+ *   idn_fail()                       结束异常辨识并撤销输出
+ *   Moto_Identify_Abort()            由外部请求取消辨识
+ *   Moto_Identify_TakeSaveFlag()     读取并清除辨识保存请求
+ ============================================================================*/
+
 #include "Moto_Identify.h"
 #include "Moto.h"
 #include "Moto_Task.h"
@@ -6,7 +20,7 @@
 #include "SMO.h"        /*辨识完要同步观测器模型参数（SMO_SetParams） */
 #include <math.h>
 
-/* 三段状态机（motor_identify.c 移植）：注入电压 → 测响应 → 算 Rs/Ls */
+/* 电阻、电感和对齐阶段共用注入电压与采样通路。 */
 
 typedef enum
 {
@@ -31,23 +45,28 @@ static uint16_t lscnt   = 0u;
 static float    rs      = 0.0f, ls = 0.0f;
 static float    i_ref   = 0.0f;     /* Ls 段 95% 判据基准（上一轮实测稳态，首轮用 cavg[1]）*/
 static uint8_t  t95_ok  = 0u;      /* 本轮 t95 是否有效 */
-static uint32_t enc90   = 0u;      /*uint16→uint32，存 21 位 enc_raw 会截断 */
-static volatile uint8_t idn_save_pending = 0u;   /* 待主循环保存 Flash */
+static uint32_t enc90   = 0u;      /* 保存 90° 电角定位时的编码器单圈计数，需容纳 21 位。 */
+static volatile uint8_t idn_save_pending = 0u;   /* 预留保存请求，当前辨识结束保持为 0。 */
 
+/***********************************************************
+ * 函数名  Moto_Identify_TakeSaveFlag()
+ * @brief  读取并清除辨识保存请求
+ * @return 有待处理请求返回 1，否则返回 0。当前流程完成后不置位。
+ ***********************************************************/
 uint8_t Moto_Identify_TakeSaveFlag(void)
 {
     if (idn_save_pending) { idn_save_pending = 0u; return 1u; }
     return 0u;
 }
 
-#define IDN_CURMAX    (0.35f)     /* 最大辨识电流 A（限流 0.5A 内）*/
+#define IDN_CURMAX    (0.35f)     /* 第二工作点的电流阈值，单位 A。 */
 #define IDN_I1        (0.6f * IDN_CURMAX)   /* 第一工作点 0.21A */
-#define IDN_UD_STEP   (0.0001f)   /* 2 V/s @20kHz（原版步长）*/
+#define IDN_UD_STEP   (0.0001f)   /* 每拍升压量，单位 V。 */
 #define IDN_UD_MAX    (8.0f)      /* 电压上限 V */
 #define IDN_WAIT      (4000u)     /* 稳定 0.2s */
-#define IDN_AVG       (1000u)     /* 平均点数（原版 100，这里 1000 更稳）*/
-#define IDN_LS_REP    (30u)       /* 电感重复次数（原版 100；本版每轮含 0.2s 稳态测量，30 轮≈6s）*/
-#define IDN_CTRL      (1.5f)      /* d 轴路径系数（R+R∥R）*/
+#define IDN_AVG       (1000u)     /* 稳定后参与均值计算的样本数。 */
+#define IDN_LS_REP    (30u)       /* 只累计到达 95% 阈值的有效轮次。 */
+#define IDN_CTRL      (1.5f)      /* 保留系数，当前 Rs 由两工作点差分直接计算。 */
 #define IDN_TIMEOUT   (400000u)   /* 20 s */
 
 volatile float IDN_dbg_u     = 0.0f;
@@ -57,6 +76,11 @@ volatile float IDN_dbg_st    = 0.0f;
 volatile float IDN_dbg_iref  = 0.0f;
 volatile float IDN_dbg_lscnt = 0.0f;
 
+/***********************************************************
+ * 函数名  idn_fail()
+ * @brief  结束异常辨识并撤销输出
+ * 输出    设置失败结果并请求停机，防止异常分支持续施加激励。
+ ***********************************************************/
 static void idn_fail(void)
 {
     ud = 0.0f; uq = 0.0f;
@@ -74,6 +98,11 @@ static void idn_fail(void)
     Moto_Set_Mode(IDLE_Mode);
 }
 
+/***********************************************************
+ * 函数名  Moto_Identify_Start()
+ * @brief  进入辨识模式并初始化工作点和计数器
+ * 输出    清空本轮状态并请求启动，实际启动仍受电机状态机约束。
+ ***********************************************************/
 void Moto_Identify_Start(void)
 {
     /* 先切模式（内部会置 moto_Stop），再清状态机，最后才开 moto_Start，避免 ISR 竞态读到旧终态 */
@@ -93,6 +122,11 @@ void Moto_Identify_Start(void)
     Moto_Set_State(moto_Start);
 }
 
+/***********************************************************
+ * 函数名  Moto_Identify_Abort()
+ * @brief  由外部请求取消辨识
+ * 输出    辨识模式下停止任务并报告中止状态。
+ ***********************************************************/
 void Moto_Identify_Abort(void)
 {
     if (M0_Param.Mode == Identify_Mode)
@@ -105,6 +139,12 @@ void Moto_Identify_Abort(void)
     }
 }
 
+/***********************************************************
+ * 函数名  Moto_Identify_Step()
+ * @brief  推进电阻、电感、编码器对齐及结束阶段
+ * 输出    依次更新 Rs、Ls、相关增益与观测器模型、方向和电角零点。
+ * @note   第一拍检查母线。运行中监测超时、反馈和 αβ 电流幅值。
+ ***********************************************************/
 void Moto_Identify_Step(void)
 {
     float id_raw;
@@ -117,11 +157,8 @@ void Moto_Identify_Step(void)
     vb = (float)ADC_Get_VBUS() / 4096.0f * 3.3f * 21.0f;
     if (total == 1u && (vb < 15.0f || vb > 40.0f)) { idn_fail(); return; }
 
-    /* ---- 采样与角度 ----
-     * Rs/Ls 段改用【编码器真实 d 轴】（Moto_EncTheta，含 theta_off）——
-     * 电流响应 → 电流"提前"到 95% → L 被低估一半（2.8 vs 5.3mH）。
-     * 编码器对齐段仍强制 wt=0（那两段本来就要人为构造 90°/0° 磁场）。
-     * ⚠ 依赖 theta_off 有效（0x54 或上次辨识结果），否则 d 轴方向偏。 */
+    /* 测 Rs、Ls 时用编码器电角度投影到 d 轴，依赖已有方向和零点。
+     * 编码器对齐时固定 wt = 0，分别沿 q、d 轴施加电压。 */
     Enc_Update();
     if (!Enc_IsHealthy())
     {
@@ -131,9 +168,9 @@ void Moto_Identify_Step(void)
     }
     M0_Param.wt = (st == IDN_ENC) ? 0.0f : Moto_EncTheta();
     Moto_DSP(&M0_Param);
-    id_raw = M0_Param.Id;            /* 原始值，不滤波（原版做法） */
+    id_raw = M0_Param.Id;            /* 阈值判据使用未滤波的 d 轴采样值。 */
 
-    /* 过流保护（限流 0.5A 内）：用 αβ 电流矢量模长平方，任意转子电角度均有效 */
+    /* αβ 电流矢量幅值超过 0.45 A 时终止辨识，比较平方以省去开方。 */
     if (((M0_Param.Ialpha * M0_Param.Ialpha) + (M0_Param.Ibeta * M0_Param.Ibeta)) > (0.45f * 0.45f))
     {
         idn_fail();
@@ -206,10 +243,7 @@ void Moto_Identify_Step(void)
             /* 等幅值 Clarke/Park 下稳态本身满足 Ud = Rs * Id，无需再除 1.5 */
             rs = (vset[1] - vset[0]) / di;
             if (rs < 0.2f || rs > 50.0f) { idn_fail(); return; }
-            /*辨识出新 Rs 后【电流环 Ki 必须跟着改】。
-             * Ki = 2π·fc·R·Ts 是按 R 派生的 —— 只改 M0_Param.Rs 不改 cur_ki，
-             * 极点零点对消就失配（辨识出 7.5Ω 仍用 5.35Ω 的 Ki → 差 1.4 倍）。
-             * 按比例缩放 = 保持用户当前带宽（0x44 调过的值不会被冲掉）。 */
+            /* 按新旧电阻比调整电流积分增益，保持原带宽设定。 */
             if (M0_Param.Rs > 0.1f)
             {
                 M0_Param.cur_ki *= (rs / M0_Param.Rs);
@@ -221,7 +255,7 @@ void Moto_Identify_Step(void)
         }
         break;
 
-    /* ================= ② 电感辨识（原版结构）================= */
+    /* ② 电感辨识。按一阶响应 t95 ≈ 3L/R 估算 L，时间步长按 50 µs 计算。 */
     case IDN_IND:
         if (flag == 0u)                       /* 等电流归零 */
         {
@@ -268,9 +302,7 @@ void Moto_Identify_Step(void)
         {
             ls = lssum * (1.0f / (float)IDN_LS_REP);
             if (ls < 1e-4f || ls > 0.1f) { idn_fail(); return; }
-            /*Kp = 2π·fc·L 也是按 L 派生的，一起缩放（保持带宽）；
-             * SMO 的模型参数同步更新（SMO.h 里写着"0x5D 辨识后在线更新"，
-             * 原来这里根本没调 SMO_SetParams，观测器一直在用旧的 5.32mH）。 */
+            /* 按电感比更新比例增益，并同步观测器模型。 */
             if (M0_Param.Ls > 1e-5f)
             {
                 M0_Param.cur_kp *= (ls / M0_Param.Ls);
@@ -283,10 +315,7 @@ void Moto_Identify_Step(void)
         }
         break;
 
-    /* ================= ③ 编码器对齐（原版移植）=================
-     * 90° 电角定位：wt=0 时施加 Uq（InvPark 后矢量在 q 轴=90°）
-     * 0°  电角定位：施加 Ud（矢量在 d 轴=0°）
-     * 两次的编码器差值 → enc_dir；0° 定位时的编码器角 → theta_off */
+    /* ③ 编码器对齐。用两次定位的最短有符号码差判断方向。 */
     case IDN_ENC:
         if (cflag == 0u)                      /* 90° 定位 */
         {
@@ -309,17 +338,14 @@ void Moto_Identify_Step(void)
                 float mech, th;
 
                 ud = 0.0f;
-                /* 90° → 0°：转子反向转 90°电角（=292 码机械）。
-                 * d = e0 − e90：负 → 编码器随电角正方向增加（dir=+1）
-                 * 正 → 编码器反向（dir=−1） */
+                /* 从 90° 到 0° 电角，若 e0 − e90 回绕后为负，取 enc_dir = +1，反之取 −1。 */
                 d = (int32_t)g_enc.raw - (int32_t)enc90;
                 if (d >  ENC_HALF_I) { d -= ENC_RES_I; }
                 if (d < -ENC_HALF_I) { d += ENC_RES_I; }
                 if (d == 0) { idn_fail(); return; }   /* 两次定位读数相同 → 编码器异常 */
                 M0_Param.enc_dir = (d < 0) ? 1.0f : -1.0f;
 
-                /* theta_off：0° 定位时 wt 必须 = 0
-                 * wt = enc_dir×(enc/16384)×2π×Pole + theta_off ≡ 0 (mod 2π) */
+                /* 0° 定位时，令 enc_dir × raw / ENC_RES_F × 2π × 极对数 + theta_off 对 2π 取模后为零。 */
                 mech = ((float)g_enc.raw / ENC_RES_F) * _2PI;
                 mech *= M0_Param.enc_dir;
                 if (mech < 0.0f) { mech += _2PI; }
@@ -330,8 +356,8 @@ void Moto_Identify_Step(void)
                 M0_Param.theta_off = (th > 0.0f) ? (_2PI - th) : 0.0f;
 
                 M0_Param.calib_ok = 1u;
-                /* 诊断：辨识完成【不自动存 Flash】。 */
-                idn_save_pending = 0u;   /* 诊断期：不自动保存 */
+                /* 成功后保留 RAM 结果，需单独请求保存。 */
+                idn_save_pending = 0u;
 
                 st = IDN_DONE;
             }
@@ -352,7 +378,7 @@ void Moto_Identify_Step(void)
         break;
     }
 
-    /* 调试量 ---- */
+    /* 辨识组 8 的 IDN_dbg_i1、IDN_dbg_i2 实际记录两个工作点的电压 vset，单位 V。 */
     IDN_dbg_u     = ud + uq;
     IDN_dbg_i1    = vset[0];
     IDN_dbg_i2    = vset[1];
@@ -367,7 +393,6 @@ void Moto_Identify_Step(void)
     M0_Param.Ud = ud;
     M0_Param.Uq = uq;
     Moto_upDate(&M0_Param);
-    /* VOFA 上报已由 Moto_Handler() 末尾统一调用，此处不再重复调用 */
 
     if (st == IDN_DONE)      { VOFA_CalibResult = 11u; }
     else if (st == IDN_FAIL) { VOFA_CalibResult = 13u; }

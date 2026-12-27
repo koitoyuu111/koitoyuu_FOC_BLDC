@@ -1,11 +1,21 @@
-/* ============================================================================
- *  校准数据 / 齿槽表的 Flash 存取
+/*============================================================================
+ * 文件    calib_flash.c    校准页与齿槽表
  *
- *  两者共用最后一页（0x0801F800，2 KB）：
- *      页内 0x000  校准数据 Calib_Data（32 B）
- *      页内 0x040  齿槽表   Cog_Data （1048 B）
- *  擦一页会同时擦掉两者，所以 Calib_Save / Cog_Save 都是"读-改-写整页"。
- * ==========================================================================*/
+ * 函数索引
+ *   Calib_CheckSum()                   计算主记录的累加和
+ *   Calib_FlashWrite()                 确认停机并重写共享页
+ *   Calib_IsValid()                    检查主记录魔数、版本和校验和
+ *   Calib_Load()                       载入方向、零点并检查齿槽表
+ *   Calib_Save()                       保存两份记录并回读核对
+ *   Calib_Erase()                      擦除整个共享页
+ *   Cog_Load()                         拷贝并验证齿槽记录
+ *   Cog_CheckSum()                     跳过校验字段计算表校验和
+ *   Cog_IsValid()                      检查 RAM 中的齿槽有效标志
+ *   Cog_Erase()                        将表置为无效并保留校准记录
+ ============================================================================*/
+
+/* calib_flash.c  校准与齿槽共用 Flash 第 63 页，页首为 Calib_Data，偏移 0x040 为 Cog_Data。
+ * Calib_Save 整页擦写并核对两份数据。Calib_Erase 擦整页，Cog_Erase 只将齿槽表置为无效再重写。 */
 
 #include "Calib.h"
 #include "Moto.h"
@@ -17,6 +27,7 @@ extern Cog_Data g_cog;
 
 
 /* 一、校验和 */
+/* 函数名  Calib_CheckSum()    功能  计算主记录的累加和 */
 static uint32_t Calib_CheckSum(const Calib_Data* d)
 {
     const uint32_t* w = (const uint32_t*)d;
@@ -34,6 +45,7 @@ static uint32_t Calib_CheckSum(const Calib_Data* d)
 
 
 /* 二、底层：擦一页 + 写 32 字节 */
+/* 函数名  Calib_FlashWrite()    功能  确认停机并重写共享页 */
 static uint8_t Calib_FlashWrite(const Calib_Data* d)
 {
     FLASH_EraseInitTypeDef erase   = {0};
@@ -101,7 +113,8 @@ static uint8_t Calib_FlashWrite(const Calib_Data* d)
  *============================================================================*/
 
 /***********************************************************
-* @brief  Flash 里有没有有效的校准数据（只判断，不加载）
+* 函数名  Calib_IsValid()
+ * @brief  Flash 里有没有有效的校准数据（只判断，不加载）
 ***********************************************************/
 uint8_t Calib_IsValid(void)
 {
@@ -116,7 +129,8 @@ uint8_t Calib_IsValid(void)
 
 
 
-/* @brief 上电读取校准数据，填进 M0_Param */
+/* 函数名  Calib_Load()
+ * @brief 校验主记录后恢复方向和电角度零点，并独立校验齿槽表。 */
 uint8_t Calib_Load(void)
 {
     const Calib_Data* rd = (const Calib_Data*)CALIB_FLASH_ADDR;
@@ -135,14 +149,15 @@ uint8_t Calib_Load(void)
      * 读不到就保持"表无效"，补偿自动关闭，不影响基础功能。 */
     Cog_Load();
 
-    /* PI 参数：【故意不读】—— 见函数头的说明 ---- */
+    /* 校准页的 PI 字段只保留存档，加载时不覆写运行增益。 */
 
     return 1u;
 }
 
 
 
-/* @brief 把当前 M0_Param 里的校准值写进 Flash */
+/* 函数名  Calib_Save()
+ * @brief 生成校准记录，连同 RAM 齿槽表一起写入并逐字节回读比对。 */
 uint8_t Calib_Save(void)
 {
     Calib_Data        d;
@@ -175,7 +190,8 @@ uint8_t Calib_Save(void)
 
 
 
-/* @brief 擦掉 Flash 里的校准数据（恢复"未校准"） */
+/* 函数名  Calib_Erase()
+ * @brief 擦除校准和齿槽共用页。函数本身不清 RAM 镜像。 */
 uint8_t Calib_Erase(void)
 {
     FLASH_EraseInitTypeDef erase   = {0};
@@ -199,10 +215,11 @@ uint8_t Calib_Erase(void)
 
 
 
-/* 齿槽前馈：用「位置→补偿电流」表在电流环前馈掉静摩擦 + 齿槽力矩 */
+/* 齿槽前馈表的加载、校验与单独失效处理。 */
 
 /***********************************************************
-* @brief  从 Flash 读齿槽表（Calib_Load 里调；也可命令重读）
+* 函数名  Cog_Load()
+ * @brief  从 Flash 读齿槽表（Calib_Load 里调；也可命令重读）
 ***********************************************************/
 void Cog_Load(void)
 {
@@ -223,7 +240,8 @@ void Cog_Load(void)
 
 
 /***********************************************************
-* @brief  算齿槽表的校验和（覆盖整表 tab[COG_N]，跳过 sum 字段自身）
+* 函数名  Cog_CheckSum()
+ * @brief  算齿槽表的校验和（覆盖整表 tab[COG_N]，跳过 sum 字段自身）
 ***********************************************************/
 uint32_t Cog_CheckSum(const Cog_Data* d)
 {
@@ -246,7 +264,8 @@ uint32_t Cog_CheckSum(const Cog_Data* d)
 
 
 /***********************************************************
-* @brief  表有效？
+* 函数名  Cog_IsValid()
+ * @brief  表有效？
 ***********************************************************/
 uint8_t Cog_IsValid(void)
 {
@@ -255,6 +274,7 @@ uint8_t Cog_IsValid(void)
 
 
 
+/* 函数名  Cog_Erase()    功能  将表置为无效并保留校准记录 */
 uint8_t Cog_Erase(void)
 {
     uint32_t i;

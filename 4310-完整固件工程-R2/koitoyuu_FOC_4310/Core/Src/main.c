@@ -90,7 +90,7 @@ int main(void)
   MX_ADC2_Init();
   MX_USB_Device_Init();
   /* USER CODE BEGIN 2 */
-  /* 外设初始化完之后进 FOC 上电流程：板级 GPIO → VOFA → 电机初始化 */
+  /* 外设初始化完之后进 FOC 上电流程：板级 GPIO → VOFA → 驱动配置 → 电机初始化 → 主循环 */
   setup();
   /* USER CODE END 2 */
 

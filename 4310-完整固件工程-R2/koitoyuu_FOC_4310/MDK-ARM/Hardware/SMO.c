@@ -1,3 +1,17 @@
+/*============================================================================
+ * 文件    SMO.c    滑模观测器和锁相环
+ *
+ * 函数索引
+ *   smo_update_discrete()              更新电流模型离散系数
+ *   smo_sat()                          限制滑模校正幅度
+ *   smo_wrap()                         将相位折回单个电周期
+ *   smo_fast_atan()                    近似计算相位补偿用的反正切
+ *   SMO_Init()                         初始化电机模型和观测状态
+ *   SMO_Update()                       更新电流估计、反电势、相位和转速
+ *   SMO_SetParams()                    校验并同步模型参数
+ *   SMO_Reset()                        清除动态估计状态，保留角度
+ ============================================================================*/
+
 #include "SMO.h"
 #include "_myMath.h"
 #include <math.h>
@@ -10,9 +24,7 @@ SMO_t SMO;
 float g_smo_pll_kp = 58.8f;
 float g_smo_pll_ki = 5240.0f;
 
-/*归一化相位误差 |sin(Δθ)| 的低通值，用于失锁检测。
- * 锁定时应 ~0.05~0.15；失锁（相位随机）时收敛到 2/π≈0.64。
- * （原来的 s_lost 标记已废弃：它只认"反电势消失"，认不出相位跑飞。） */
+/* 归一化鉴相误差绝对值的低通结果，供重捕获判据使用。 */
 static float   s_sphi_f = 0.0f;
 
 /* E 矢量旋转方向估计（解决【反转失锁】） */
@@ -22,10 +34,8 @@ static float   s_cross_f   = 0.0f;
 
 static uint16_t s_stop_cnt = 0u;
 
-/* 精确指数离散化预计算系数（Ts = 50 µs）：
- *   F = exp(-Rs*Ts/Ls),  G = (1 - F)/Rs
- *   i_hat[k+1] = F * i_hat[k] + G * (u - E_raw)
- * 在 SMO_Init / SMO_SetParams 时更新，20 kHz ISR 中零除法、零 expf。 */
+/* 缓存电流模型离散系数 F = exp(−Rs·Ts/Ls)、G = (1−F)/Rs。
+ * 初始化、更新电机参数或采样周期变化时重算，常规采样拍复用缓存。 */
 static float    s_smo_F     = 0.95096f;
 static float    s_smo_G     = 0.009166f;
 static float    s_smo_ts    = 50e-6f;
@@ -34,6 +44,7 @@ static float    s_smo_phi_eff = SMO_BOUNDARY_A;
 #define SMO_INV_2PI             (0.15915494309f)
 #define SMO_INV_WC_RAD          (1.0f / SMO_WC_RAD)
 
+/* 函数名  smo_update_discrete()    功能  更新电流模型离散系数 */
 static void smo_update_discrete(float Ts)
 {
     float x, F, G, phi_min;
@@ -60,6 +71,7 @@ static void smo_update_discrete(float Ts)
 
 /* 饱和函数：|x| ≤ 1 线性，外面截断。
  * 代替书里的 sgn()：切换项变连续，抖振从"ks 那么大的方波"降到"小纹波" */
+/* 函数名  smo_sat()    功能  限制滑模校正幅度 */
 static float smo_sat(float x)
 {
     if (x >  1.0f) return  1.0f;
@@ -68,6 +80,7 @@ static float smo_sat(float x)
 }
 
 /* 角度归一化到 [0, 2π) —— 无 fmodf 快速实现（省 ~150 周期/次） */
+/* 函数名  smo_wrap()    功能  将相位折回单个电周期 */
 static float smo_wrap(float th)
 {
     int32_t k;
@@ -92,6 +105,7 @@ static float smo_wrap(float th)
 }
 
 /* 快速 atan(x) 有理近似：|x|<=0.25 时误差 <0.0006°，替代 20kHz 内的 atan2f */
+/* 函数名  smo_fast_atan()    功能  近似计算相位补偿用的反正切 */
 static inline float smo_fast_atan(float x)
 {
     return x / (1.0f + 0.28125f * x * x);
@@ -101,6 +115,7 @@ static inline float smo_fast_atan(float x)
 /*==============================================================================
  * 初始化（上电调一次）
  *============================================================================*/
+/* 函数名  SMO_Init()    功能  初始化电机模型和观测状态 */
 void SMO_Init(void)
 {
     SMO.Rs   = SMO_RS_DEF;
@@ -135,6 +150,7 @@ void SMO_Init(void)
 /*==============================================================================
  * 一个控制周期跑一次（20 kHz，Ts = 50 µs）
  *============================================================================*/
+/* 函数名  SMO_Update()    功能  更新电流估计、反电势、相位和转速 */
 void SMO_Update(float u_alpha, float u_beta,
                 float i_alpha, float i_beta,
                 float Ts)
@@ -183,7 +199,7 @@ void SMO_Update(float u_alpha, float u_beta,
     SMO.E_mag = sqrtf(SMO.E_alpha * SMO.E_alpha + SMO.E_beta * SMO.E_beta);
     if (!(SMO.E_mag == SMO.E_mag)) { SMO.E_mag = 0.0f; }
 
-    /* 【为什么必须加】PLL 的积分器在 err = 0 时既不增也不减。 */
+    /* 反电势持续偏低时复位观测状态，防止 PLL 积分残留。 */
     if (SMO.E_mag < SMO_STOP_E_V)
     {
         if (s_stop_cnt < SMO_STOP_N) { s_stop_cnt++; }
@@ -250,7 +266,7 @@ void SMO_Update(float u_alpha, float u_beta,
             th_e = smo_wrap(th_e);
 
             SMO.theta_pll = th_e;
-            s_sphi_f      = 0.0f;       /* 重新积累，天然形成 ≥25ms 的重试间隔 */
+            s_sphi_f      = 0.0f;       /* 清零误差统计，下次重捕获需要重新累计。 */
 
             if (SMO.reacq_cnt < 200u) { SMO.reacq_cnt++; }
 
@@ -317,8 +333,7 @@ void SMO_Update(float u_alpha, float u_beta,
 #endif
 }
 
-/*==============================================================================
-*============================================================================*/
+/* 函数名  SMO_SetParams()    功能  校验并同步模型参数 */
 void SMO_SetParams(float rs, float ls)
 {
     if (rs > 0.1f && rs < 50.0f)  SMO.Rs = rs;      /* 合理范围护栏 */
@@ -328,6 +343,7 @@ void SMO_SetParams(float rs, float ls)
 
 /*强制复位（语义见 SMO.h）。
  * 停机/急停/退出闭环时调，解决"电机停了 n̂ 还挂着"的无输入自激。 */
+/* 函数名  SMO_Reset()    功能  清除动态估计状态，保留角度 */
 void SMO_Reset(void)
 {
     SMO.pll_integ   = 0.0f;

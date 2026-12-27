@@ -1,5 +1,17 @@
-/* 仅由电流环包含。单次捕获静态占用 6 KiB，主循环改索引前先置空闲。
- * ADC 中断可以抢占主循环，记录就绪后冻结环形缓冲，供分包读取。 */
+/*============================================================================
+ * 文件    moto_trace.inc    电流单次阶跃捕获
+ * 入口    Trace_OnControlTick()
+ * 由 moto_current.c 包含。ADC 中断生产样本，冻结后主循环分页读取。
+ * 每条记录含 8 个浮点数，最多保留 32 拍触发前样本。
+ *
+ * 函数索引
+ *   Trace_OnControlTick()            在 PWM 更新后检查是否需要记录本拍
+ *   Trace_Interrupted()              中止尚未完成的捕获
+ *   Trace_Arm()                      取消旧记录并按需等待下一次目标阶跃
+ *   Trace_Sample()                   识别目标变化并写入一行电流环快照
+ *   Trace_Page()                     将冻结样本或实时状态填入 0x77 应答
+ ============================================================================*/
+
 #include "moto_trace.h"
 #include <string.h>
 static volatile uint8_t s_trace_state;
@@ -7,12 +19,24 @@ static volatile uint32_t trace_gen, trace_count, trace_wr, trace_pre, trace_flag
 static volatile float trace_id, trace_iq, trace_bw, trace_kp, trace_ki;
 static volatile float trace_buf[TRACE_LEN][8];
 
+/***********************************************************
+ * 函数名  Trace_Interrupted()
+ * @brief  中止尚未完成的捕获
+ * 输出    等待或采集状态改为 TRACE_ABORT，已就绪记录不变。
+ ***********************************************************/
 static void Trace_Interrupted(void)
 {
     if (s_trace_state == TRACE_ARMED || s_trace_state == TRACE_ACTIVE)
         s_trace_state = TRACE_ABORT;
 }
 
+/***********************************************************
+ * 函数名  Trace_Arm()
+ * @brief  取消旧记录并按需等待下一次目标阶跃
+ * @param  enable 为零时仅取消，非零时记录触发基线并等待。
+ * 输出    更新记录代号并清空读写进度。运行条件不满足时中止。
+ * @note   不启动电机，也不主动改变电流目标。
+ ***********************************************************/
 void Trace_Arm(uint8_t enable)
 {
     s_trace_state = TRACE_IDLE;
@@ -26,6 +50,13 @@ void Trace_Arm(uint8_t enable)
         M0_Param.cur_ang_src != CUR_ANG_ENC) Trace_Interrupted();
 }
 
+/***********************************************************
+ * 函数名  Trace_Sample()
+ * @brief  识别目标变化并写入一行电流环快照
+ * @param  d、q 为实际应用的两轴电流参考，单位 A。
+ * 输出    记录目标、参考、反馈和轴电压，达到 TRACE_LEN 后冻结。
+ * @note   触发比较的是 Id_tgt、Iq_tgt，触发当拍同时保存开关与增益。
+ ***********************************************************/
 static void Trace_Sample(float d, float q)
 {
     volatile float *row;
@@ -54,7 +85,13 @@ static void Trace_Sample(float d, float q)
     else if (++trace_count == TRACE_LEN) s_trace_state = TRACE_READY;
 }
 
-/* 第 0 页报告捕获状态，数据页返回冻结序列中的原始浮点位模式。 */
+/***********************************************************
+ * 函数名  Trace_Page()
+ * @brief  将冻结样本或实时状态填入 0x77 应答
+ * @param  page 为页号，w 指向调用方提供的应答字数组。
+ * @return 成功返回 1，数据未冻结或样本页号越界返回 0。
+ * @note   第 0 页为摘要，1～192 页为样本，第 193 页读取当前开关。
+ ***********************************************************/
 uint8_t Trace_Page(uint32_t page, uint32_t *w)
 {
     uint32_t state = s_trace_state;
@@ -93,7 +130,12 @@ uint8_t Trace_Page(uint32_t page, uint32_t *w)
     return 1u;
 }
 
-/* 未触发和已冻结时都不改写缓冲。由电流环调用，每拍最多写入一个样本。 */
+/***********************************************************
+ * 函数名  Trace_OnControlTick()
+ * @brief  在 PWM 更新后检查是否需要记录本拍
+ * @param  id_ref、iq_ref 为本拍送入 PI 的参考，单位 A。
+ * 输出    只在等待触发或采集中调用 Trace_Sample。
+ ***********************************************************/
 static inline void Trace_OnControlTick(float id_ref, float iq_ref)
 {
     if (s_trace_state == TRACE_ARMED || s_trace_state == TRACE_ACTIVE)

@@ -4,20 +4,10 @@
 /* 统一调参、编码器、位置诊断与交付版本，独立于 Flash 记录格式。 */
 #define KOITOYUU_APP_VERSION 30501u
 /* 同一 App 协议版本下的工程构建号。上位机按 30501 进行严格匹配。 */
-#define KOITOYUU_APP_BUILD 2u
+#define KOITOYUU_APP_BUILD 3u
 
-/* ============================================================================
- *  VOFA 通信总入口（调度层）
- *
- *  分工：
- *    comm_uart.c  —— 串口物理层：搬字节
- *    comm_usb.c   —— USB 物理层：搬字节
- *    vofa_proto.c —— 协议层：帧格式、解析、组帧（零硬件依赖）
- *    vofa.c       —— 本文件对应层：分频、乒乓缓冲、按链路分发
- *    vofa_cmd.c   —— 命令派发（业务层）
- *
- *  对外只需要这三个函数：Init / Push（中断）/ Poll（主循环）。
- * ==========================================================================*/
+/* vofa.h  命令号、运行状态与收发入口。
+ * VOFA_Init 注册端口，采样中断通过 VOFA_NeedFrame 判断是否组帧，主循环 VOFA_Poll 处理命令和发送。 */
 
 #include "main.h"
 #include "comm_port.h"
@@ -96,7 +86,7 @@ enum VOFA_CmdId
     CMD_SPD_KI          = 0x47,     /* 速度环 I: A/(rpm·s) */
 
     CMD_CALIB_SAVE      = 0x50,     /* 校准存 Flash */
-    CMD_CALIB_ERASE     = 0x51,     /* 擦除校准 */
+    CMD_CALIB_ERASE     = 0x51,     /* 擦除校准记录与齿槽表共用页 */
     CMD_CALIB_AUTO      = 0x54,     /* 一键全自动标定 */
     CMD_SET_THETA_OFF   = 0x56,     /* 电角度零点 rad */
     CMD_POS_TGT         = 0x57,     /* 位置目标 rad */
@@ -105,7 +95,7 @@ enum VOFA_CmdId
     CMD_POS_VMAX        = 0x5A,     /* 位置环限速 rpm */
     CMD_SMO_EN          = 0x5B,     /* SMO 观测器开关 */
     CMD_SMO_ZERO        = 0x5C,     /* SMO 零偏校准 */
-    CMD_IDENTIFY        = 0x5D,     /* Rs/Ls 在线辨识 */
+    CMD_IDENTIFY        = 0x5D,     /* Rs、Ls 辨识及编码器对齐 */
     CMD_SET_DC          = 0x5E,     /* 母线电压 V */
     CMD_ENC_DIR         = 0x5F,     /* 编码器方向 ±1 */
 
@@ -119,8 +109,8 @@ enum VOFA_CmdId
     CMD_SL_CLOSE        = 0x67,     /* 切 SMO 闭环 */
     CMD_IF_IQ           = 0x68,     /* I/F q 轴电流 A */
     CMD_IF_ACC          = 0x69,     /* I/F 升频斜率 rpm/s */
-    CMD_PLL_KP          = 0x6A,     /* PLL Kp 阻尼 */
-    CMD_PLL_KI          = 0x6B,     /* PLL Ki 带宽 */
+    CMD_PLL_KP          = 0x6A,     /* PLL 比例增益 */
+    CMD_PLL_KI          = 0x6B,     /* PLL 积分增益 */
     CMD_SL_AUTO         = 0x6C,     /* 无感自动切换开关 */
     CMD_VOFA_LINK       = 0x6D,     /* 上行通道 0=串口 1=USB 2=两者 */
     CMD_STATUS_QUERY    = 0x6E,     /* USB 应答含查询号、模式与实际状态 */
@@ -137,7 +127,7 @@ enum VOFA_CmdId
 /* ============================================================================
  *  三、变量组：业务上报（上位机看的状态量）
  * ==========================================================================*/
-extern volatile uint8_t  VOFA_CalibResult;  /* 校准结果 0=没做 1=成功 2=失败 */
+extern volatile uint8_t  VOFA_CalibResult;  /* 共享结果码，需结合命令解释。零点自动标定进度 11～18，失败 20～24。 */
 extern volatile uint8_t  VOFA_CogState;     /* 齿槽表状态 COG_ST_* */
 extern volatile uint8_t  VOFA_CogBad;       /* 标定失败作废 bin 数 */
 extern volatile float    VOFA_CogRaw;       /* 标定实时保持电流 Iq A */
@@ -151,7 +141,7 @@ extern volatile uint8_t  VOFA_ReinitReq;    /* 0x75 受控重新初始化请求�
  *  四、对外接口
  * ==========================================================================*/
 
-/* 上电初始化：注册端口回调 + 初始化两个端口 + 先发一帧空帧占位 */
+/* 初始化已编译的端口并注册回调。 */
 void    VOFA_Init(void);
 
 /* 电流环中断里调用：先判是否到达上报分频且缓冲空闲（非上报拍跳过 12 路组装） */

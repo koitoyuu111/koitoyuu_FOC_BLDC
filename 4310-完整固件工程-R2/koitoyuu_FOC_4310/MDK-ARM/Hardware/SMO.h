@@ -3,9 +3,7 @@
 
 #include "main.h"
 
-/* SMO（滑模观测器）+ PLL —— 无感转子位置估计
- * 相对教材的改进：sat 代替 sgn（抑抖振）、相位补偿用 PLL 自己的 ω̂、
- * 不需要 ψf（转速由 PLL PI 直接输出，自带符号）、anti-windup + 全程限幅。 */
+/* SMO.h  滑模观测器估算反电势，PLL 跟踪转子电角度和带符号转速。 */
 
 /**** 总开关 ****/
 #define SMO_ENABLE              (1)         /* 观测器常开（运行时由 smo_en 控制） */
@@ -17,7 +15,7 @@
 #define SMO_KS_MIN              (0.8f)      /* 自适应下限 */
 #define SMO_KS_MAX              (12.0f)     /* 自适应上限 */
 
-#define SMO_I_HAT_MAX           (3.0f)      /* A 观测电流硬限幅（防 NaN 污染全链） */
+#define SMO_I_HAT_MAX           (3.0f)      /* A，限制有限观测电流的幅值。 */
 #define SMO_WRAP_LIM            (1.0e6f)    /* rad 超过此值视为数值异常，归零 */
 
 /* 停机复位：E 低于此幅值持续 N 拍 → 清 PLL 积分与 ω̂ */
@@ -47,10 +45,7 @@
 #define SMO_REACQ_SIN_TH        (0.45f)     /* 低通均值阈值（≈平均 27°；失锁时收敛到 0.64） */
 #define SMO_REACQ_SIN_K         (0.002f)    /* 低通系数，τ ≈ 25 ms @20kHz */
 
-/* PLL 归一化鉴相参数：
- * 鉴相误差按 SMO_PLL_EREF_V / max(|E|, SMO_PLL_ENORM_MIN) 归一化，
- * 使 50~1000 rpm 全速域内 PLL 带宽和阻尼比保持恒定，且在标称点 3.0V(~200rpm)
- * 与现有 g_smo_pll_kp=58.8 / g_smo_pll_ki=5240 100% 兼容。 */
+/* 鉴相误差按 SMO_PLL_EREF_V / max(|E|, SMO_PLL_ENORM_MIN) 缩放，减小反电势幅值对环路增益的影响。 */
 #define SMO_PLL_ENORM_EN        (1)
 #define SMO_PLL_EREF_V          (3.0f)      /* V 标称参考反电势（≈200 rpm） */
 #define SMO_PLL_ENORM_MIN       (0.30f)     /* V 归一化下限（防零速除零，最大增益 10×） */
@@ -90,9 +85,9 @@ typedef struct
 
     float dir;              /* E 矢量旋转方向 +1 正转 / −1 反转（鉴相器乘符号用） */
 
-    float lock_quality;     /* 归一化相位误差低通值：锁定 0.05~0.15，失锁 →0.64 */
+    float lock_quality;     /* 归一化鉴相误差的滤波量，供诊断和重捕获使用。 */
 
-    uint16_t reacq_cnt;     /* 重捕获计数：每 10 ms 衰减 1，≥3 判失锁 */
+    uint16_t reacq_cnt;     /* 重捕获时递增，每 200 拍尝试减 1。外层与 SL_LOST_REACQ 比较。 */
 
     float pll_err;          /* PLL 相位误差 ε（已乘 dir） */
     float theta_pll;        /* 补偿前的 PLL 角度 */

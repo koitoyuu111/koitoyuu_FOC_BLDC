@@ -1,3 +1,17 @@
+/*============================================================================
+ * 文件    boot_usb.c    引导程序的 USB 接口
+ *
+ * 函数索引
+ *   BootUsb_Init()                     清空接收索引和发送标志
+ *   BootUsb_Pop()                      从环形缓冲取一个字节
+ *   BootUsb_Count()                    读取未消费字节数
+ *   BootUsb_RxCallback()               将 CDC 收到的字节存入环形缓冲
+ *   BootUsb_TxCplt()                   记录发送完成事件
+ *   BootUsb_IsReady()                  检查 CDC 是否已配置
+ *   BootUsb_Send()                     在超时限制内提交数据并等待完成
+ *   BootUsb_SendByte()                 发送单字节应答
+ ============================================================================*/
+
 #include "boot_usb.h"
 #include "boot.h"
 #include "stm32g4xx_hal.h"
@@ -21,6 +35,7 @@ static volatile uint16_t s_rx_r = 0u;      /* 读指针，主循环改 */
 static volatile uint8_t  s_tx_done = 0u;   /* 发送完成标志，中断置 1 */
 
 
+/* 函数名  BootUsb_Init()    功能  清空接收索引和发送标志 */
 void BootUsb_Init(void)
 {
     s_rx_w    = 0u;
@@ -29,6 +44,7 @@ void BootUsb_Init(void)
 }
 
 
+/* 函数名  BootUsb_Pop()    功能  从环形缓冲取一个字节 */
 int BootUsb_Pop(uint8_t *b)
 {
     if (b == NULL)                       { return 0; }
@@ -40,6 +56,7 @@ int BootUsb_Pop(uint8_t *b)
 }
 
 
+/* 函数名  BootUsb_Count()    功能  读取未消费字节数 */
 uint16_t BootUsb_Count(void)
 {
     uint16_t w = s_rx_w;
@@ -50,6 +67,7 @@ uint16_t BootUsb_Count(void)
 }
 
 
+/* 函数名  BootUsb_RxCallback()    功能  将 CDC 收到的字节存入环形缓冲 */
 void BootUsb_RxCallback(const uint8_t *buf, uint32_t len)
 {
     uint32_t i;
@@ -72,12 +90,14 @@ void BootUsb_RxCallback(const uint8_t *buf, uint32_t len)
 }
 
 
+/* 函数名  BootUsb_TxCplt()    功能  记录发送完成事件 */
 void BootUsb_TxCplt(void)
 {
     s_tx_done = 1u;
 }
 
 
+/* 函数名  BootUsb_IsReady()    功能  检查 CDC 是否已配置 */
 uint8_t BootUsb_IsReady(void)
 {
     /* pClassData 在 SET_CONFIGURATION 之前是 NULL */
@@ -90,6 +110,7 @@ uint8_t BootUsb_IsReady(void)
 }
 
 
+/* 函数名  BootUsb_Send()    功能  在超时限制内提交数据并等待完成 */
 void BootUsb_Send(const uint8_t *buf, uint16_t len)
 {
     uint32_t t0;
@@ -125,6 +146,7 @@ void BootUsb_Send(const uint8_t *buf, uint16_t len)
 }
 
 
+/* 函数名  BootUsb_SendByte()    功能  发送单字节应答 */
 void BootUsb_SendByte(uint8_t b)
 {
     BootUsb_Send(&b, 1u);

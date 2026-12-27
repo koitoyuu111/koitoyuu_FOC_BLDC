@@ -1,3 +1,19 @@
+/*============================================================================
+ * 文件    fun.c    上电入口与后台任务
+ *
+ * 函数索引
+ *   App_ResetCause_Decode()            解析复位标志
+ *   App_ResetCause_Capture()           锁存引导程序传递或本机读取的复位原因
+ *   App_PutStr()                       向限长缓冲追加字符串
+ *   App_PutU32()                       追加无符号十进制数
+ *   App_PutHex()                       追加十六进制字段
+ *   App_ResetCauseName()               将复位原因转成可读名称
+ *   App_SendHeartbeat()                采样未就绪时提交心跳
+ *   App_SendDiagLine()                 构建启动与驱动诊断行
+ *   App_HeartbeatAndRecoveryPoll()     处理诊断、受控重初始化和 USB 心跳
+ *   setup()                            执行上电初始化并进入主循环
+ ============================================================================*/
+
 #include "fun.h"
 
 #include "main.h"
@@ -20,6 +36,7 @@ uint8_t  g_reset_flags     = 0u;
 uint8_t  g_reset_cause     = (uint8_t)RESET_CAUSE_UNKNOWN;
 uint8_t  g_reset_from_boot = 0u;
 
+/* 函数名  App_ResetCause_Decode()    功能  解析复位标志 */
 uint8_t App_ResetCause_Decode(uint32_t csr_raw)
 {
     uint32_t f = csr_raw & APP_RCC_CSR_FLAGS_MASK;
@@ -34,6 +51,7 @@ uint8_t App_ResetCause_Decode(uint32_t csr_raw)
     return (uint8_t)RESET_CAUSE_UNKNOWN;
 }
 
+/* 函数名  App_ResetCause_Capture()    功能  锁存引导程序传递或本机读取的复位原因 */
 void App_ResetCause_Capture(void)
 {
     uint32_t csr = RCC->CSR & APP_RCC_CSR_FLAGS_MASK;
@@ -66,14 +84,13 @@ void App_ResetCause_Capture(void)
 }
 
 
-/* ============================================================================
- *  独立通信心跳与详细启动诊断行（不依赖 ADC 中断，兼容现有 FluxScope 解析器）
- * ==========================================================================*/
+/* USB 心跳和启动诊断由主循环生成，不依赖 ADC 中断。 */
 #define APP_HB_FRAME_PERIOD_MS      (100u)      /* ADC 未启动时的 10 Hz 独立保活帧 */
 #define APP_HB_DIAG_PERIOD_MS       (2000u)     /* ADC 未启动时的 0.5 Hz 诊断详情行 */
 #define APP_BOOT_DIAG_DELAY_MS      (500u)      /* 正常启动后延迟发送一次开机诊断行 */
 
 #if COMM_EN_USB
+/* 函数名  App_PutStr()    功能  向限长缓冲追加字符串 */
 static uint16_t App_PutStr(uint8_t *dst, uint16_t pos, uint16_t cap, const char *s)
 {
     while ((*s != '\0') && (pos < cap))
@@ -83,6 +100,7 @@ static uint16_t App_PutStr(uint8_t *dst, uint16_t pos, uint16_t cap, const char 
     return pos;
 }
 
+/* 函数名  App_PutU32()    功能  追加无符号十进制数 */
 static uint16_t App_PutU32(uint8_t *dst, uint16_t pos, uint16_t cap, uint32_t v)
 {
     uint32_t div = 1000000000u;
@@ -99,6 +117,7 @@ static uint16_t App_PutU32(uint8_t *dst, uint16_t pos, uint16_t cap, uint32_t v)
     return pos;
 }
 
+/* 函数名  App_PutHex()    功能  追加十六进制字段 */
 static uint16_t App_PutHex(uint8_t *dst, uint16_t pos, uint16_t cap, uint32_t v, uint8_t digits)
 {
     static const char hex[] = "0123456789ABCDEF";
@@ -111,6 +130,7 @@ static uint16_t App_PutHex(uint8_t *dst, uint16_t pos, uint16_t cap, uint32_t v,
     return pos;
 }
 
+/* 函数名  App_ResetCauseName()    功能  将复位原因转成可读名称 */
 static const char *App_ResetCauseName(uint8_t cause)
 {
     switch (cause)
@@ -127,12 +147,14 @@ static const char *App_ResetCauseName(uint8_t cause)
 }
 
 /* 仅通信保活。没有 ADC 样本时不能发 JustFloat，否则会被记入实验曲线。 */
+/* 函数名  App_SendHeartbeat()    功能  采样未就绪时提交心跳 */
 static void App_SendHeartbeat(void)
 {
     static const uint8_t line[] = "[4310-HB] sampling=0\n";
     (void)CommUsb_Tx(line, (uint16_t)(sizeof(line) - 1u));
 }
 
+/* 函数名  App_SendDiagLine()    功能  构建启动与驱动诊断行 */
 static void App_SendDiagLine(void)
 {
     uint8_t  line[240];
@@ -184,6 +206,7 @@ static void App_SendDiagLine(void)
 }
 #endif
 
+/* 函数名  App_HeartbeatAndRecoveryPoll()    功能  处理诊断、受控重初始化和 USB 心跳 */
 static void App_HeartbeatAndRecoveryPoll(void)
 {
     uint32_t now = HAL_GetTick();
@@ -256,7 +279,7 @@ static void App_HeartbeatAndRecoveryPoll(void)
         }
         else if (s_boot_diag_sent == 0u)
         {
-            /* 正常启动后：待 USB 正常波形流稳定 500 ms，上报一次开机与复位原因摘要（不刷屏） */
+            /* 采样就绪时，按 USB 连接时间延迟上报一次启动摘要，不检测波形稳定性。 */
             if ((now - s_conn_tick) >= APP_BOOT_DIAG_DELAY_MS)
             {
                 s_boot_diag_sent = 1u;
@@ -281,6 +304,7 @@ static void App_HeartbeatAndRecoveryPoll(void)
  *  ⚠ CubeMX 的 NVIC 页不要勾 "ADC1 and ADC2 global interrupt"，
  *    否则 stm32g4xx_it.c 会生成同名 ADC1_2_IRQHandler → L6200E 重复定义。
  * ==========================================================================*/
+/* 函数名  setup()    功能  执行上电初始化并进入主循环 */
 void setup(void)
 {
     /* ---- 1. 板级 GPIO：中断探针、驱动使能脚（CubeMX 里没配，这里补）---- */
@@ -306,11 +330,10 @@ void setup(void)
     {
         VOFA_Poll();                    /* 发波形 + 派发下行命令 */
         App_HeartbeatAndRecoveryPoll(); /* 独立通信心跳 + 0x62 诊断 + 0x75 受控重初始化 */
-        Ota_Poll();                     /* OTA 请求（有请求就复位进 bootloader，不返回） */
+        Ota_Poll();                     /* 主循环处理 OTA 请求。写标志成功后复位，失败时返回。 */
         Calib_AutoPoll();               /* 一键自动标定状态机 */
 
-        /* 齿槽标定按 1 ms 推进。算表阶段会多次遍历整张表，
-         * 放中断里会把 ADC 和 USART1 一起拖死，所以必须留在主循环。 */
+        /* 主循环按毫秒节拍推进齿槽标定，避免在采样中断内遍历整表。 */
         {
             static uint32_t s_cog_tick = 0u;
             uint32_t now = HAL_GetTick();
@@ -321,7 +344,7 @@ void setup(void)
             }
         }
 
-        /* Flash 保存：整页擦写约 25 ms，只能在主循环做 */
+        /* 主循环消费保存标志并尝试写页。此处未将 Calib_Save 返回值传递给标定状态机。 */
         if (Moto_Identify_TakeSaveFlag() != 0u) { (void)Calib_Save(); }
         if (Cog_TakeSaveFlag() != 0u)           { (void)Calib_Save(); }
     }

@@ -1,3 +1,34 @@
+/*============================================================================
+ * 文件    Moto.c    电机硬件、采样调度与波形映射
+ *
+ * 函数索引
+ *   Moto_BoardGpio_Init()              初始化板级控制和探针引脚
+ *   Moto_Driver_Enable()               按板级开关控制驱动使能引脚
+ *   Moto_NVIC_Init()                   配置采样中断优先级
+ *   ADC1_2_IRQHandler()                处理注入转换完成事件并分发控制任务
+ *   _myMath_Init()                     保留查表初始化接口，表已固化
+ *   _my_sinf()                         由弧度查表计算正弦
+ *   _my_cosf()                         由弧度查表计算余弦
+ *   Moto_SamplingReady()               查询采样链就绪状态
+ *   Moto_HardwareFlags()               汇总硬件诊断标志
+ *   Moto_StopHardwareChain()           停用 PWM 并停止采样链
+ *   Moto_StartHardwareChain()          按依赖顺序启动采样与定时器
+ *   Moto_ControlledReinit()            停机后重试驱动和采样初始化
+ *   Moto_Init()                        设置默认值、加载记录并初始化电机
+ *   Moto_DSP()                         从 ADC 原码换算母线与相电流
+ *   Moto_upDate()                      执行逆变换、调制并刷新三相比较值
+ *   Moto_VOFA_BuildFrame()             按组号填充 CH0～CH11
+ *   Moto_VOFA_Update()                 按上报分频决定是否构建快照
+ *   Moto_Set_State()                   更新运行状态
+ *   Moto_Set_Mode()                    停机并重置切换模式所需的控制状态
+ *   Moto_Current_SetBandwidth()        根据带宽重新计算电流 PI
+ *   Moto_FOC_Clark()                   将相电流转换为 αβ 分量
+ *   Moto_FOC_Park()                    计算 d、q 轴电流
+ *   Moto_FOC_InvPark()                 将 dq 电压投影到 αβ 轴
+ *   Moto_FOC_InvClark()                将 αβ 电压还原为三相电压
+ *   Moto_FOC_SVPWM_0()                 为三相电压叠加共模偏置
+ ============================================================================*/
+
 #include "Moto.h"
 #include "moto_damping.h"
 #include "Stspin32G4.h"   /*要显示 STSPIN32G4 故障状态字节 */
@@ -15,6 +46,7 @@
  * 你的 CubeMX 工程里 MX_GPIO_Init() 只开了各个端口的时钟，没有配任何输出脚，
  * 所以 PC13 探针（还有可能用到的驱动使能脚）在这里补上，不需要动 CubeMX。
  *============================================================================*/
+/* 函数名  Moto_BoardGpio_Init()    功能  初始化板级控制和探针引脚 */
 void Moto_BoardGpio_Init(void)
 {
     GPIO_InitTypeDef GPIO_InitStruct = {0};
@@ -47,6 +79,7 @@ void Moto_BoardGpio_Init(void)
 /*==============================================================================
  * 驱动使能
  *============================================================================*/
+/* 函数名  Moto_Driver_Enable()    功能  按板级开关控制驱动使能引脚 */
 void Moto_Driver_Enable(void)
 {
 #if (DRV_EN_ENABLE)
@@ -57,7 +90,8 @@ void Moto_Driver_Enable(void)
 
 /* 中断：入口 + 优先级（全部在电机模块里管，不走 CubeMX） */
 
-/* @brief ADC1/ADC2 中断优先级 + 使能（单独一个函数，归 Moto_Init 调用） */
+/* 函数名  Moto_NVIC_Init()
+ * @brief ADC1/ADC2 中断优先级 + 使能（单独一个函数，归 Moto_Init 调用） */
 void Moto_NVIC_Init(void)
 {
     HAL_NVIC_SetPriority(ADC1_2_IRQn, 0, 0);
@@ -72,6 +106,7 @@ void Moto_NVIC_Init(void)
 volatile uint32_t g_adc_sequences;
 volatile uint8_t g_init_step;
 
+/* 函数名  ADC1_2_IRQHandler()    功能  处理注入转换完成事件并分发控制任务 */
 void ADC1_2_IRQHandler(void)
 {
     uint32_t isr = ADC1->ISR;
@@ -235,12 +270,14 @@ static const float s_sin_tab[_MATH_LUT_N + 1] =
 };
 
 /* 保留已有初始化接口。正弦表已编入 Flash，不占运行时建表时间。 */
+/* 函数名  _myMath_Init()    功能  保留查表初始化接口，表已固化 */
 void _myMath_Init(void)
 {
 }
 
 /* 查表前保护浮点转整数。停机仍更新遥测，不能假定每次都经电流环检查。
  * 常规电角度不需要取余。异常角直接返回原非有限量，避免产生无效索引。 */
+/* 函数名  _my_sinf()    功能  由弧度查表计算正弦 */
 float _my_sinf(float angle_rad)
 {
     float table_pos, fraction;
@@ -258,6 +295,7 @@ float _my_sinf(float angle_rad)
     return s_sin_tab[index] + fraction * (s_sin_tab[index + 1] - s_sin_tab[index]);
 }
 
+/* 函数名  _my_cosf()    功能  由弧度查表计算余弦 */
 float _my_cosf(float x)
 {
     return _my_sinf(x + (_PI * 0.5f));      /* cos(x) = sin(x + π/2) */
@@ -267,6 +305,7 @@ float _my_cosf(float x)
 
 static uint8_t s_sampling_ready = 0u;
 
+/* 函数名  Moto_SamplingReady()    功能  查询采样链就绪状态 */
 uint8_t Moto_SamplingReady(void)
 {
     return s_sampling_ready;
@@ -274,6 +313,7 @@ uint8_t Moto_SamplingReady(void)
 
 /* 只读快照。位 0..11 对应 WAKE, READY, nFAULT, CEN, MOE, ADC1, ADC2,
  * SPI1, 采样链, 电流零偏, 编码器健康, 零点标定。位 12 由协议层补急停锁存。 */
+/* 函数名  Moto_HardwareFlags()    功能  汇总硬件诊断标志 */
 uint32_t Moto_HardwareFlags(void)
 {
     const uint32_t pins = GPIOE->IDR;
@@ -287,6 +327,7 @@ uint32_t Moto_HardwareFlags(void)
 }
 
 /* 彻底关闭 PWM 输出与双 ADC 注入链（仅主循环调用，确保重新校准前 ADC 处于关闭态） */
+/* 函数名  Moto_StopHardwareChain()    功能  停用 PWM 并停止采样链 */
 static void Moto_StopHardwareChain(void)
 {
     s_sampling_ready = 0u;
@@ -317,6 +358,7 @@ static void Moto_StopHardwareChain(void)
 
 /* 启动硬件采样链：校验驱动结果 → ADC1/2 自校准 → TIM1 三相互补 PWM → 双 ADC 注入 → 电流零偏校准。
  * 任何一步失败都彻底回滚到 MOE=0、停机态；成功也保持 moto_Stop / IDLE_Mode，绝不自启动电机。 */
+/* 函数名  Moto_StartHardwareChain()    功能  按依赖顺序启动采样与定时器 */
 static uint8_t Moto_StartHardwareChain(void)
 {
     uint32_t start_ms;
@@ -340,7 +382,7 @@ static uint8_t Moto_StartHardwareChain(void)
     g_init_step = 3u;
     if (HAL_ADCEx_Calibration_Start(&hadc2, ADC_SINGLE_ENDED) != HAL_OK) { goto init_failed; }
 
-    /* 运放自校准 + 启动（当前旧板：必须执行，三个都不能少） */
+    /* 仅非 Board3 在线采样配置使用片内运放，自校准后再启动。 */
 #if !HW_BOARD3_INLINE_SENSE
     HAL_OPAMP_SelfCalibrate(&hopamp1);
     HAL_OPAMP_SelfCalibrate(&hopamp2);
@@ -407,6 +449,7 @@ init_failed:
 }
 
 /* 受控重新初始化（仅在确认停机、满足保护条件后由用户显式触发，绝不自动运行电机） */
+/* 函数名  Moto_ControlledReinit()    功能  停机后重试驱动和采样初始化 */
 uint8_t Moto_ControlledReinit(void)
 {
     uint8_t ok;
@@ -460,10 +503,11 @@ uint8_t Moto_ControlledReinit(void)
     return ok;
 }
 
+/* 函数名  Moto_Init()    功能  设置默认值、加载记录并初始化电机 */
 void Moto_Init(void)
 {
     s_sampling_ready = 0u;
-    /**** 0. 三角函数查表 —— 必须最先 ****/
+    /* 保留数学库初始化入口，正弦表已在编译期生成。 */
 #if (_MATH_LUT_EN)
     _myMath_Init();
 #endif
@@ -507,9 +551,7 @@ void Moto_Init(void)
     /* 编码器运行时开关：上电取 OL_ENC_EN 的默认值，以后运行中可单独改 */
     g_enc.en = (uint8_t)(OL_ENC_EN);
 
-    /* 电流环：先按【默认带宽】算出 Kp/Ki 落进去
-     * （这样"改默认"只需要改 Moto.h 的 CUR_BW_DEF_HZ 一个数，
-     * 不再可能出现 Kp 改了、Ki 忘了改的情况）*/
+    /* 先按默认带宽和电机参数计算电流 PI，之后可由有效的调参记录覆盖。 */
     Moto_Current_SetBandwidth(CUR_BW_DEF_HZ);
     M0_Param.cur_i_d    = 0.0f;
     M0_Param.cur_i_q    = 0.0f;
@@ -564,19 +606,13 @@ void Moto_Init(void)
     M0_Param.vofa_grp   = VOFA_GRP_VF;
 
     /**** 读 Flash 里的校准数据，覆盖上面的默认值 ****/
-    /* 读不到就会保持默认值 —— 绝不会让 Flash 里的随机数进控制回路。
-     * ⚠ 必须在设完默认值之后调用，顺序别反。
-     * 返回值存进 calib_ok：后面用它决定"上电要不要自动启动"、
-     * 以及"允不允许进电流环"。 */
+    /* 先设置默认值，再尝试载入零点和方向。calib_ok 记录载入结果，不代表运行许可。 */
     M0_Param.calib_ok = Calib_Load();
 
     /* 表仍从 Flash 读取，前馈仅由 0x37 显式开启。 */
     M0_Param.cog_en = 0u;
 
-    /* 编码器 SPI 初始化（补，血泪）：Enc_Init 全工程本来的唯一
-     * 初始化了：SPI 不使能 → Enc_ReadRaw 永远超时返回 0 → 速度环看转速
-     * 恒 0，PI 打满 ±spd_iq_max 狂摆、电机不转。
-     * 放回这里才是它的家（幂等，重复调无害）。 */
+    /* 启动采样链前配置编码器 SPI 和 DMA。 */
     Enc_Init();
     /* PWM 启动前在主循环初始化观测器，避免占用 20 kHz 中断。 */
     SMO_Init();
@@ -592,6 +628,7 @@ void Moto_Init(void)
  * 电流采样 + 坐标变换
  * 这个函数在 20 kHz 的 ADC 注入完成中断里被调用，一次别干太多事。
  *============================================================================*/
+/* 函数名  Moto_DSP()    功能  从 ADC 原码换算母线与相电流 */
 void Moto_DSP(struct Moto_Param* moto)
 {
     /**** 1. 读三相电流原始码值 + 母线电压 ****/
@@ -633,13 +670,14 @@ void Moto_DSP(struct Moto_Param* moto)
 /*==============================================================================
  * 调制输出：dq → αβ → ABC → 零序注入 SVPWM → 写 CCR
  *============================================================================*/
+/* 函数名  Moto_upDate()    功能  执行逆变换、调制并刷新三相比较值 */
 void Moto_upDate(struct Moto_Param* moto)
 {
     Moto_FOC_InvPark(moto);
     Moto_FOC_InvClark(moto);
     Moto_FOC_SVPWM_0(moto);
 
-    /* 占空比 = 0.5 + U相/Vbus */
+    /* 占空比以 0.5 为中心，三相电压按配置值 DC 归一化。 */
     PWM_Set_CCR_A( PWM_DutyClamp(0.5f + moto->Ua / moto->DC) * moto->ARR );
     PWM_Set_CCR_B( PWM_DutyClamp(0.5f + moto->Ub / moto->DC) * moto->ARR );
     PWM_Set_CCR_C( PWM_DutyClamp(0.5f + moto->Uc / moto->DC) * moto->ARR );
@@ -651,6 +689,7 @@ void Moto_upDate(struct Moto_Param* moto)
  * VOFA 上位机里也要把"通道数"改成 12，否则帧长对不上（52 字节/帧）
  *============================================================================*/
 /* 组装当前 VOFA 分组的 12 路浮点快照（供 ISR 正常波形与主循环独立心跳共用） */
+/* 函数名  Moto_VOFA_BuildFrame()    功能  按组号填充 CH0～CH11 */
 void Moto_VOFA_BuildFrame(float *ch)
 {
     float th_enc;
@@ -671,8 +710,8 @@ void Moto_VOFA_BuildFrame(float *ch)
         ch[4]  = M0_Param.Ia;
         ch[5]  = M0_Param.Ib;
         ch[6]  = M0_Param.Ic;
-        ch[7]  = M0_Param.Id;               /* Park 后 d 轴：对齐准就是满幅 */
-        ch[8]  = M0_Param.Iq;               /* 对齐偏了这里就有值 */
+        ch[7]  = M0_Param.Id;               /* Park 变换后的 d 轴电流（A） */
+        ch[8]  = M0_Param.Iq;               /* Park 变换后的 q 轴电流（A） */
         ch[9]  = M0_Param.Uq;               /* V/F 直接给的电压 */
         ch[10] = M0_Param.cur_umag;         /* 实际电压矢量模长 */
         ch[11] = (float)M0_Param.ol_stage;  /* 0=ALIGN 1=RAMP 2=RUN */
@@ -746,6 +785,7 @@ void Moto_VOFA_BuildFrame(float *ch)
     case VOFA_GRP_SL:
         ch[0]  = foc_wrap_2pi(SMO.theta_e - M0_Param.smo_zero_off - g_sl_align_off);
         ch[1]  = M0_Param.wt;               /* 实际拿去 Park 的电角度 */
+        /* CH2 随角度源变更单位。切入 SMO 后为转速差（rpm），切入前为电角差（rad）。 */
         ch[2]  = (M0_Param.cur_ang_src == CUR_ANG_SMO)
                ? (SMO.n_rpm - rpm_dir)
                : foc_wrap_pi(SMO.theta_e - M0_Param.smo_zero_off - g_sl_align_off - M0_Param.wt);
@@ -753,19 +793,19 @@ void Moto_VOFA_BuildFrame(float *ch)
         ch[4]  = rpm_dir;                   /* 编码器实测 */
         ch[5]  = SMO.E_mag;                 /* 反电势幅值 V */
         ch[6]  = SMO.pll_err;               /* PLL 相位误差 */
-        ch[7]  = SMO.lock_quality;          /* 锁定质量（失锁往 0.64 走） */
-        ch[8]  = (float)SMO.reacq_cnt;      /* 重捕获计数（≥3 判失锁） */
+        ch[7]  = SMO.lock_quality;          /* 滤波后的归一化鉴相误差 */
+        ch[8]  = (float)SMO.reacq_cnt;      /* 重捕获计数，供外层组合判据使用 */
         ch[9]  = g_sl_align_off;            /* 切换瞬间的相位对齐量 rad */
         ch[10] = g_sl_spd_ref;              /* 速度斜坡当前值 rpm */
-        ch[11] = g_sl_auto_dbg;             /* 自动切换诊断：-1 未使能 / 0 判据不满足 / 1~ 计拍 */
+        ch[11] = g_sl_auto_dbg;             /* 窗口满足率 0～100%，不可用时为 −1 */
         break;
 
     /* ── 组6：校准模式（电角度零点 + 方向）── */
     case VOFA_GRP_CALIB:
         ch[0]  = M0_Param.theta_off;        /* 电角度零点 rad */
         ch[1]  = M0_Param.enc_dir;          /* 编码器方向 ±1 */
-        ch[2]  = (float)M0_Param.calib_ok;  /* Flash 校准是否有效 */
-        ch[3]  = (float)VOFA_CalibResult;   /* 标定结果 0/1/2，进度 11~18，失败 20~24 */
+        ch[2]  = (float)M0_Param.calib_ok;  /* 当前校准有效标志，亦可由命令设定 */
+        ch[3]  = (float)VOFA_CalibResult;   /* 共享结果码。自动零点标定进度 11～18，成功 1，失败 20～24。 */
         ch[4]  = th_enc;                    /* 实测机械角 rad */
         ch[5]  = M0_Param.wt;               /* 命令电角度 rad */
         ch[6]  = foc_wrap_pi(Moto_EncTheta() - M0_Param.wt);  /* 角差：标定时应恒定 = theta_off */
@@ -858,6 +898,7 @@ void Moto_VOFA_BuildFrame(float *ch)
     }
 }
 
+/* 函数名  Moto_VOFA_Update()    功能  按上报分频决定是否构建快照 */
 void Moto_VOFA_Update(void)
 {
     float ch[VOFA_CH_NUM];
@@ -878,6 +919,7 @@ void Moto_VOFA_Update(void)
  *============================================================================*/
 volatile uint8_t g_stop_reason = 0u;    /* 失能原因码，见 Moto.h 的说明 */
 
+/* 函数名  Moto_Set_State()    功能  更新运行状态 */
 void Moto_Set_State(enum Moto_State x)
 {
     if (x == moto_Stop)
@@ -921,6 +963,7 @@ void Moto_Set_State(enum Moto_State x)
     M0_Param.State = x;
 }
 
+/* 函数名  Moto_Set_Mode()    功能  停机并重置切换模式所需的控制状态 */
 void Moto_Set_Mode(enum Moto_Mode x)
 {
     /* ① 先强制失能（必须在改 Mode 和清外环之前！）：
@@ -965,7 +1008,8 @@ void Moto_Set_Mode(enum Moto_Mode x)
 }
 
 
-/* @brief 按【目标带宽】直接设定电流环 PI（极点零点对消法） */
+/* 函数名  Moto_Current_SetBandwidth()
+ * @brief 按【目标带宽】直接设定电流环 PI（极点零点对消法） */
 void Moto_Current_SetBandwidth(float fc_hz)
 {
     float kp, ki;
@@ -983,6 +1027,7 @@ void Moto_Current_SetBandwidth(float fc_hz)
  *============================================================================*/
 
 /* Clarke：ABC → αβ */
+/* 函数名  Moto_FOC_Clark()    功能  将相电流转换为 αβ 分量 */
 void Moto_FOC_Clark(struct Moto_Param* foc)
 {
     float al, be;
@@ -992,6 +1037,7 @@ void Moto_FOC_Clark(struct Moto_Param* foc)
 }
 
 /* Park：αβ → dq */
+/* 函数名  Moto_FOC_Park()    功能  计算 d、q 轴电流 */
 void Moto_FOC_Park(struct Moto_Param* foc)
 {
     float d, q;
@@ -1001,6 +1047,7 @@ void Moto_FOC_Park(struct Moto_Param* foc)
 }
 
 /* 逆 Park：dq → αβ */
+/* 函数名  Moto_FOC_InvPark()    功能  将 dq 电压投影到 αβ 轴 */
 void Moto_FOC_InvPark(struct Moto_Param* foc)
 {
     float al, be;
@@ -1010,6 +1057,7 @@ void Moto_FOC_InvPark(struct Moto_Param* foc)
 }
 
 /* 逆 Clarke：αβ → ABC */
+/* 函数名  Moto_FOC_InvClark()    功能  将 αβ 电压还原为三相电压 */
 void Moto_FOC_InvClark(struct Moto_Param* foc)
 {
     float a, b, c;
@@ -1020,6 +1068,7 @@ void Moto_FOC_InvClark(struct Moto_Param* foc)
 }
 
 /* SVPWM：min-max 零序注入 */
+/* 函数名  Moto_FOC_SVPWM_0()    功能  为三相电压叠加共模偏置 */
 void Moto_FOC_SVPWM_0(struct Moto_Param* foc)
 {
     float a = foc->Ua, b = foc->Ub, c = foc->Uc;

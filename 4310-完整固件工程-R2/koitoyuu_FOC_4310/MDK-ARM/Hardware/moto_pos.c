@@ -1,6 +1,28 @@
-/* 有感位置环。控制路径：反馈解圈 → 取目标 → 更新轨迹 → 生成速度 → 保护。
- * 电角度由电流环独立选择。组 11 连续角用度，组 4 兼容旧协议用弧度。
- * 仅控制中断修改本文件私有状态，主循环经 servo.pending 邮箱提交目标。 */
+/*============================================================================
+ * 文件    moto_pos.c    位置跟踪、保护与往返试验
+ * 入口    Moto_Position_Loop()
+ * 每个电流拍进入，默认每 10 个速度拍更新一次位置给定。
+ * 规划用连续机械角（度），位置 P 使用弧度误差，速度环接收 RPM。
+ *
+ * 信号路径  goal（目标）→ 轨迹规划 → ref（本拍参考）→ 跟踪误差 → 位置 P + 速度前馈 → spd_ref。
+ * 调试      组 11 的 CH3 为 ref − meas，CH4 为 goal − meas，单位均为度。
+ *           轨迹尚未结束时，CH4 很大也可能是正常现象。跟随保护使用 CH3 对应的误差。
+ *
+ * 函数索引
+ *   Moto_Position_Loop()             按两级分频调度位置、速度和电流环
+ *   Pos_Step()                       完成一拍位置反馈、指令处理、轨迹推进与保护
+ *   Moto_Position_Reset()            撤销位置请求、自动往返和本次轨迹状态
+ *   Pos_StopFault()                  记录位置故障并通过统一状态机停机
+ *   Pos_Begin()                      以上电后本次使能的首个反馈建立第零圈
+ *   Pos_SetGoal()                    在运动中更新连续角目标
+ *   Pos_StartReturnTest()            记住原目标并开始第一段往返
+ *   Pos_AdvanceReturnTest()          在端点到位后计时并推进下一段
+ *   Pos_ReadFeedback()               选择位置补偿并把单圈机械角展开为连续角
+ *   Pos_ConsumeRequest()             取出并校验主循环提交的一条位置命令
+ *   Pos_SpeedReference()             把轨迹跟随误差与规划速度合成为速度指令
+ *   Pos_CheckTracking()              判定跟随超差、疑似堵转、定位超时和到位
+ ============================================================================*/
+
 #include "Moto_Task.h"
 #include "vofa.h"
 #include "moto_trajectory.h"
@@ -29,7 +51,11 @@ static struct {
     uint8_t legs_left;
 } s_position;
 
-/* 停机撤销未执行请求和往返。保留末次故障码及角度供上位机排查。 */
+/***********************************************************
+ * 函数名  Moto_Position_Reset()
+ * @brief  撤销位置请求、自动往返和本次轨迹状态
+ * 输出    清空待执行指令和规划速度，保留末次角度及故障码供停机诊断。
+ ***********************************************************/
 void Moto_Position_Reset(void)
 {
     MotoServoState *servo = &M0_Param.servo;
@@ -42,6 +68,12 @@ void Moto_Position_Reset(void)
     if (servo->phase < POS_FAULT_FOLLOW) servo->phase = POS_IDLE;
 }
 
+/***********************************************************
+ * 函数名  Pos_StopFault()
+ * @brief  记录位置故障并通过统一状态机停机
+ * @param  reason 为 11 跟随超差、12 疑似堵转、13 定位超时或 14 条件异常。
+ * 输出    同一原因写入伺服阶段与全局停机码，然后请求 moto_Stop。
+ ***********************************************************/
 static void Pos_StopFault(uint8_t reason)
 {
     M0_Param.servo.phase = reason;
@@ -49,7 +81,13 @@ static void Pos_StopFault(uint8_t reason)
     Moto_Set_State(moto_Stop);
 }
 
-/* 使能首拍以测量角为轨迹起点。0x57 可以停机预装，不在此清邮箱。 */
+/***********************************************************
+ * 函数名  Pos_Begin()
+ * @brief  以上电后本次使能的首个反馈建立第零圈
+ * @param  angle_rad 为本次滤波后的单圈机械角，单位 rad。
+ * 输出    重置圈数、计时和轨迹。初始目标、参考均对齐当前角度。
+ * @note   保留停机期间通过 0x57 预装的单圈请求，随后由邮箱处理。
+ ***********************************************************/
 static void Pos_Begin(float angle_rad)
 {
     MotoServoState *servo = &M0_Param.servo;
@@ -65,7 +103,12 @@ static void Pos_Begin(float angle_rad)
     servo->phase = POS_SETTLING;
 }
 
-/* 改目标保留当前速度、滤波队列和跟随保护计时，连续发令不能延后故障。 */
+/***********************************************************
+ * 函数名  Pos_SetGoal()
+ * @brief  在运动中更新连续角目标
+ * @param  goal_deg 为本次使能坐标系下的目标，单位度。
+ * 输出    清零到位和端点停留计数，保留规划速度、滤波历史及跟随保护计时。
+ ***********************************************************/
 static void Pos_SetGoal(float goal_deg)
 {
     M0_Param.servo.goal = goal_deg;
@@ -73,6 +116,13 @@ static void Pos_SetGoal(float goal_deg)
     M0_Param.servo.phase = POS_ACCEL;
 }
 
+/***********************************************************
+ * 函数名  Pos_StartReturnTest()
+ * @brief  记住原目标并开始第一段往返
+ * @param  offset_deg 为相对原目标的有符号偏移，单位度。
+ * 输出    设定六段行程和首个目标，置位 auto_run。
+ * @note   调用前由请求处理函数核对组号、到位状态和偏移范围。
+ ***********************************************************/
 static void Pos_StartReturnTest(float offset_deg)
 {
     M0_Param.servo.auto_run = 1u;
@@ -82,7 +132,12 @@ static void Pos_StartReturnTest(float offset_deg)
     Pos_SetGoal(s_position.home_deg + offset_deg);
 }
 
-/* 三次往返共六段，奇数余段返回原目标。最后一次到位后保持原目标。 */
+/***********************************************************
+ * 函数名  Pos_AdvanceReturnTest()
+ * @brief  在端点到位后计时并推进下一段
+ * 输出    每端保持 500 ms，六段完成后清除自动标志并保持原目标。
+ * @note   仅到位状态调用。剩余段数异常时停机。
+ ***********************************************************/
 static void Pos_AdvanceReturnTest(void)
 {
     if (!M0_Param.servo.auto_run) return;
@@ -99,8 +154,13 @@ static void Pos_AdvanceReturnTest(void)
                 ((s_position.legs_left & 1u) ? 0.0f : s_position.offset_deg));
 }
 
-/* 相邻两次采样位移必须小于半圈。先检查拟合表与方向，再送机械角低通，
- * 避免无效表污染下一拍历史。补偿不改变原始编码器计数和换相角。 */
+/***********************************************************
+ * 函数名  Pos_ReadFeedback()
+ * @brief  选择位置补偿并把单圈机械角展开为连续角
+ * @param  speed_rpm 为输出指针，写入用于到位与堵转判断的转速。
+ * @return 1 表示反馈可用，0 表示拟合条件、数值、行程或自动试验组号异常。
+ * @note   跨零按相邻角差超过半圈判定。位置角补偿不改变电流环换相角。
+ ***********************************************************/
 static uint8_t Pos_ReadFeedback(float *speed_rpm)
 {
     MotoServoState *servo = &M0_Param.servo;
@@ -122,8 +182,12 @@ static uint8_t Pos_ReadFeedback(float *speed_rpm)
     return !servo->auto_run || M0_Param.vofa_grp == VOFA_GRP_SERVO;
 }
 
-/* 只消费一条完整请求。单圈以轨迹为起点走最近路径，相对值基于前次目标。
- * 运行条件可能在收包后变化，因此消费时重新验证目标与往返许可。 */
+/***********************************************************
+ * 函数名  Pos_ConsumeRequest()
+ * @brief  取出并校验主循环提交的一条位置命令
+ * @return 无待处理命令或接受有效目标时返回 1，拒绝异常请求时返回 0。
+ * @note   单圈从轨迹角走最近路径。多圈为绝对度数，相对量叠加到上次目标。
+ ***********************************************************/
 static uint8_t Pos_ConsumeRequest(void)
 {
     MotoServoState *servo = &M0_Param.servo;
@@ -155,11 +219,16 @@ static uint8_t Pos_ConsumeRequest(void)
     return fabsf(servo->goal) <= POS_LIMIT_DEG;
 }
 
-/* 反馈项只乘轨迹误差，不能直接用终点误差，否则会绕过斜坡。
- * ff 无量纲，乘规划速度得到 RPM，最后对两项之和限速。 */
+/***********************************************************
+ * 函数名  Pos_SpeedReference()
+ * @brief  把轨迹跟随误差与规划速度合成为速度指令
+ * 输出    更新组 4 的单圈弧度值和位置误差，将限幅结果写入 spd_ref。
+ * @note   误差取轨迹减反馈，不能用最终目标替代。前馈系数直接乘规划速度。
+ ***********************************************************/
 static void Pos_SpeedReference(void)
 {
     const MotoServoState *servo = &M0_Param.servo;
+    /* 组 4 保留单圈弧度显示。误差必须由连续角先作差再转成 rad，跨零时才不会多出一圈。 */
     M0_Param.pos_ref = foc_wrap_2pi(servo->ref / POS_DEG_PER_RAD);
     M0_Param.pos_tgt = foc_wrap_2pi(servo->goal / POS_DEG_PER_RAD);
     M0_Param.pos_err = (servo->ref - servo->meas) / POS_DEG_PER_RAD;
@@ -170,14 +239,20 @@ static void Pos_SpeedReference(void)
                                 -M0_Param.pos_vmax, M0_Param.pos_vmax);
 }
 
-/* 跟随超限优先于堵转。堵转要求同时存在位置误差、低转速和高电流请求。
- * 其判据使用外环 Iq 目标，不是经过阻尼、齿槽补偿后的实测电流。 */
+/***********************************************************
+ * 函数名  Pos_CheckTracking()
+ * @brief  判定跟随超差、疑似堵转、定位超时和到位
+ * @param  done 表示轨迹已结束，speed_rpm 为反馈机械转速。
+ * 输出    更新伺服阶段与各保护计数。到位后推进往返，异常时停机。
+ * @note   堵转检查外环 Iq 目标。到位还要求位置误差和速度连续合格 50 ms。
+ ***********************************************************/
 static void Pos_CheckTracking(uint8_t done, float speed_rpm)
 {
     MotoServoState *servo = &M0_Param.servo;
     const float error_deg = fabsf(servo->ref - servo->meas);
     const uint8_t stalled = error_deg > POS_STALL_DEG && fabsf(speed_rpm) < POS_STILL_RPM &&
         fabsf(M0_Param.Iq_tgt) >= POS_STALL_IQ_RATIO * M0_Param.spd_iq_max;
+    /* 两个计数器只累计连续超限的时间。跟随看轨迹差，疑似堵转还要求低速和高电流目标。 */
     s_position.follow_ticks = error_deg > POS_FOLLOW_DEG ? s_position.follow_ticks + 1u : 0u;
     s_position.stall_ticks = stalled ? s_position.stall_ticks + 1u : 0u;
     if (s_position.follow_ticks >= POS_TICKS_MS(200u)) {
@@ -188,6 +263,7 @@ static void Pos_CheckTracking(uint8_t done, float speed_rpm)
         Pos_StopFault(POS_FAULT_STALL);
         return;
     }
+    /* 只有规划器走完才计算到位等待时间，长行程的加速、匀速、减速不消耗该时限。 */
     if (!done) {
         if (fabsf(servo->accel) < 0.1f) servo->phase = POS_CRUISE;
         else servo->phase = servo->velocity * servo->accel > 0 ? POS_ACCEL : POS_DECEL;
@@ -212,6 +288,12 @@ static void Pos_CheckTracking(uint8_t done, float speed_rpm)
     Pos_AdvanceReturnTest();
 }
 
+/***********************************************************
+ * 函数名  Pos_Step()
+ * @brief  完成一拍位置反馈、指令处理、轨迹推进与保护
+ * 输出    发布轨迹角、速度和加速度，再计算外环给定并判断到位。
+ * @note   反馈、命令或轨迹无效时以原因 14 停机，不继续执行后续步骤。
+ ***********************************************************/
 static void Pos_Step(void)
 {
     MotoServoState *servo = &M0_Param.servo;
@@ -236,7 +318,12 @@ static void Pos_Step(void)
     Pos_CheckTracking(result == TRAJ_DONE, speed_rpm);
 }
 
-/* 默认每两拍进入速度环，每十个速度拍进入位置环。停机后跳过余下的 PI。 */
+/***********************************************************
+ * 函数名  Moto_Position_Loop()
+ * @brief  按两级分频调度位置、速度和电流环
+ * 输出    位置拍更新 spd_ref，速度拍调用共享 PI，其余拍只执行电流环。
+ * @note   位置保护触发停机后跳过本拍余下控制。
+ ***********************************************************/
 void Moto_Position_Loop(void)
 {
     if (++g_spd_div < SPD_LOOP_DIV) {

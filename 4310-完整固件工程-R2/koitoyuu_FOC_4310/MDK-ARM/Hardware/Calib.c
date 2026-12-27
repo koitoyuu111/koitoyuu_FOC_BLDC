@@ -1,3 +1,25 @@
+/*============================================================================
+ * 文件    Calib.c    方向与电角度零点标定
+ *
+ * 函数索引
+ *   Calib_ThetaReset()                 清空角差累加器
+ *   Calib_ThetaAccum()                 在匀速段累计角差的正弦与余弦
+ *   Calib_ThetaFinalize()              检查样本数并求圆周均值
+ *   Calib_ThetaPairReset()             清除正反两趟记录
+ *   Calib_ThetaFinalizeTo()            保存指定方向的测量结果
+ *   Calib_ThetaPairFinish()            合并两趟角度并更新零点
+ *   Calib_EncDirCheck()                用编码器增量与指令方向判断极性
+ *   Calib_IsReady()                    检查方向取值与零点范围
+ *   Cala_Elapsed()                     判断当前阶段是否达到等待时间
+ *   Cala_Goto()                        切换标定阶段并同步进度
+ *   Calib_AutoStart()                  请求自动标定
+ *   Calib_AutoAbort()                  中止标定并恢复默认目标
+ *   Calib_AutoBusy()                   判断是否处于标定阶段
+ *   Cala_StartSpin()                   初始化一趟开环旋转
+ *   Cala_SpinPoll()                    检查匀速时长和总时限
+ *   Calib_AutoPoll()                   在主循环推进正反转和保存
+ ============================================================================*/
+
 /* ============================================================================
  *  电角度零点标定 + 一键全自动标定
  *
@@ -15,7 +37,7 @@
 #include <math.h>
 
 
-/* 五、一键全自动标定（非阻塞状态机，主循环里推进） */
+/* 自动标定由主循环轮询。中断在开环匀速阶段累计角差。 */
 
 typedef enum
 {
@@ -52,9 +74,7 @@ static uint8_t  s_off_ok[2] = {0u, 0u};
 
 
 
-/*==============================================================================
- * 四、测量
- *============================================================================*/
+/* 角度测量与方向判断 */
 
 /***********************************************************
 * @brief   电角度零点标定 —— 运行中累加（每个控制周期调）
@@ -64,6 +84,7 @@ static volatile float    s_th_sin_sum = 0.0f;   /* 圆周均值 sin 累加（防
 static volatile float    s_th_cos_sum = 0.0f;   /* 圆周均值 cos 累加 */
 static volatile uint32_t s_th_n       = 0u;     /* 累加了多少点 */
 
+/* 函数名  Calib_ThetaReset()    功能  清空角差累加器 */
 void Calib_ThetaReset(void)
 {
     s_th_sin_sum = 0.0f;
@@ -72,6 +93,7 @@ void Calib_ThetaReset(void)
 }
 
 
+/* 函数名  Calib_ThetaAccum()    功能  在匀速段累计角差的正弦与余弦 */
 void Calib_ThetaAccum(void)
 {
     float th_enc;
@@ -105,6 +127,7 @@ void Calib_ThetaAccum(void)
 
 
 
+/* 函数名  Calib_ThetaFinalize()    功能  检查样本数并求圆周均值 */
 uint8_t Calib_ThetaFinalize(void)
 {
     uint32_t n;
@@ -130,6 +153,7 @@ uint8_t Calib_ThetaFinalize(void)
 }
 
 
+/* 函数名  Calib_ThetaPairReset()    功能  清除正反两趟记录 */
 void Calib_ThetaPairReset(void)
 {
     s_off[0] = s_off[1] = 0.0f;
@@ -138,7 +162,8 @@ void Calib_ThetaPairReset(void)
 
 
 /***********************************************************
-* @brief  把当前累计结果收成一次 theta_off，并记到第 half 趟里
+* 函数名  Calib_ThetaFinalizeTo()
+ * @brief  把当前累计结果收成一次 theta_off，并记到第 half 趟里
 * @param  half  0 = 正转那趟，1 = 反转那趟
 * @return 1 = 点数够，0 = 点数不够（这趟白转了）
 ***********************************************************/
@@ -155,7 +180,8 @@ uint8_t Calib_ThetaFinalizeTo(uint8_t half)
 }
 
 
-/* @brief 两趟都收好了 → 取平均，写进 M0_Param.theta_off */
+/* 函数名  Calib_ThetaPairFinish()
+ * @brief 两趟都收好了 → 取平均，写进 M0_Param.theta_off */
 uint8_t Calib_ThetaPairFinish(void)
 {
     float d;
@@ -179,7 +205,8 @@ uint8_t Calib_ThetaPairFinish(void)
 
 
 
-/* @brief 编码器方向自检 —— 运行时反复调用，自动收敛 */
+/* 函数名  Calib_EncDirCheck()
+ * @brief 编码器方向自检 —— 运行时反复调用，自动收敛 */
 void Calib_EncDirCheck(void)
 {
     static uint8_t vote_n = 0u;
@@ -218,7 +245,8 @@ void Calib_EncDirCheck(void)
 
 
 
-/* @brief 标定状态摘要：1 = 方向和零点都像样了 */
+/* 函数名  Calib_IsReady()
+ * @brief 标定状态摘要：1 = 方向和零点都像样了 */
 uint8_t Calib_IsReady(void)
 {
     if ((M0_Param.enc_dir != 1.0f) && (M0_Param.enc_dir != -1.0f))
@@ -235,30 +263,28 @@ uint8_t Calib_IsReady(void)
 
 
 /* 每步的"等够了没" */
+/* 函数名  Cala_Elapsed()    功能  判断当前阶段是否达到等待时间 */
 static uint8_t Cala_Elapsed(uint32_t ms)
 {
     return ((HAL_GetTick() - g_cala_t0) >= ms) ? 1u : 0u;
 }
 
 
+/* 函数名  Cala_Goto()    功能  切换标定阶段并同步进度 */
 static void Cala_Goto(CalAutoState s)
 {
     g_cala       = s;
     g_cala_t0    = HAL_GetTick();
     g_spin_run_t0 = 0u;                     /* 换步就重新等"进入 RUN" */
 
-    /* 顺带把进度写到上位机那个结果变量上（VOFA 校准组 ch6/ch7 就是它）：
-     * 10+n = 正在自动标定，第 n 步        1 = 成功        2 = 失败
-     * 借用 vofa.h 的变量而不是自己再开一个 —— 上位机只认这一个。 */
+    /* 组 6 的 CH3 复用 VOFA_CalibResult。自动标定进度为 11～18，成功为 1，失败为 20～24。 */
     if ((s >= CALA_STOP1) && (s <= CALA_SAVE))
     {
         VOFA_CalibResult = (uint8_t)(10u + (uint8_t)s);
     }
     else if (s == CALA_DONE)
     {
-        /* 标定过程中把 ol_f_e_hz 改过（对齐时给 0.5Hz、判方向时给 ±100rpm 当量），
-         * 结束必须恢复默认 —— 否则用户之后启动时"目标转速"还是标定残留值，
-         * 表现就是"启动了但几乎不转/转得很怪"。（踩过） */
+        /* 两趟都曾覆盖开环目标，退出时恢复编译期默认电频率。 */
         M0_Param.ol_f_e_hz = OL_ElecFreq_Hz;
         VOFA_CalibResult   = 1u;
     }
@@ -275,6 +301,7 @@ static void Cala_Goto(CalAutoState s)
 
 
 
+/* 函数名  Calib_AutoStart()    功能  请求自动标定 */
 void Calib_AutoStart(void)
 {
     if ((g_cala != CALA_IDLE) && (g_cala != CALA_DONE) && (g_cala != CALA_FAIL))
@@ -297,6 +324,7 @@ void Calib_AutoStart(void)
 
 
 
+/* 函数名  Calib_AutoAbort()    功能  中止标定并恢复默认目标 */
 void Calib_AutoAbort(void)
 {
     if ((g_cala != CALA_IDLE) && (g_cala != CALA_DONE) && (g_cala != CALA_FAIL))
@@ -309,6 +337,7 @@ void Calib_AutoAbort(void)
 
 
 
+/* 函数名  Calib_AutoBusy()    功能  判断是否处于标定阶段 */
 uint8_t Calib_AutoBusy(void)
 {
     if ((g_cala == CALA_IDLE) || (g_cala == CALA_DONE) || (g_cala == CALA_FAIL))
@@ -321,7 +350,8 @@ uint8_t Calib_AutoBusy(void)
 
 
 /***********************************************************
-* @brief  起一趟旋转（正/反共用）：复位开环 → 进 ALIGN → 给目标转速
+* 函数名  Cala_StartSpin()
+ * @brief  起一趟旋转（正/反共用）：复位开环 → 进 ALIGN → 给目标转速
 * @param  rpm  目标转速，正 = 正转，负 = 反转
 ***********************************************************/
 static void Cala_StartSpin(float rpm)
@@ -329,9 +359,7 @@ static void Cala_StartSpin(float rpm)
     Moto_Set_Mode(Openloop_Mode);
     Moto_OpenLoop_Reset();                  /* 进 ALIGN，角度归 0 */
 
-    /* ⚠ 目标频率要在这里就设成 slew 的终点：
-     * 阶段机是"按斜率爬向 ol_f_e_hz"的，ALIGN 期间 ol_w 恒为 0，
-     * 一进 RAMP 就开始朝它爬 —— 正好。 */
+    /* 对齐期间 ol_w 为零，预先写入升频阶段要到达的目标。 */
     M0_Param.ol_f_e_hz = rpm * M0_Param.Pole / 60.0f;
     Moto_Set_State(moto_Start);
 }
@@ -339,7 +367,8 @@ static void Cala_StartSpin(float rpm)
 
 
 /***********************************************************
-* @brief  旋转段公共推进：等进 RUN → 再跑 CALA_T_SPIN_MS → 返回 1（该收尾了）
+* 函数名  Cala_SpinPoll()
+ * @brief  旋转段公共推进：等进 RUN → 再跑 CALA_T_SPIN_MS → 返回 1（该收尾了）
 * 每拍都把目标频率写一遍（值一样，无害）—— 顺便挡住中途被人改掉。
 ***********************************************************/
 static uint8_t Cala_SpinPoll(float rpm)
@@ -348,11 +377,7 @@ static uint8_t Cala_SpinPoll(float rpm)
 
     if (M0_Param.ol_stage == OL_RUN)
     {
-        /* 稳定时长必须从【进入 RUN 那一刻】开始算！
-         * 以前是从进入 SPIN 算的，但升频本身就要 2.8s（对齐 0.5s +
-         * 23.3Hz/10Hz每秒），等 ol_stage 到 RUN 时早就超过阈值了
-         * → 立刻跳走 → Calib_ThetaAccum 一个点都没累到
-         * → Finalize 点数不足 → 报"校准失败"。（踩过） */
+        /* 匀速采样时间从进入 RUN 后开始计，不含对齐和升频用时。 */
         if (g_spin_run_t0 == 0u)
         {
             g_spin_run_t0 = HAL_GetTick();
@@ -367,8 +392,7 @@ static uint8_t Cala_SpinPoll(float rpm)
         g_spin_run_t0 = 0u;                 /* 还没进 RUN（或在 ALIGN/RAMP），不计时 */
     }
 
-    /* 总超时兜底：升频一直上不去就别卡死
-     *（这种情况 Finalize 会因点数不足而失败，失败码 21 能区分出来）*/
+    /* 单趟达到总时限也转入收尾，样本是否足够由 FinalizeTo 判断。 */
     if (Cala_Elapsed(CALA_T_SPIN_MAX_MS) != 0u)
     {
         return 1u;
@@ -379,6 +403,7 @@ static uint8_t Cala_SpinPoll(float rpm)
 
 
 
+/* 函数名  Calib_AutoPoll()    功能  在主循环推进正反转和保存 */
 void Calib_AutoPoll(void)
 {
     /* 即使两次轮询之间已经重新同步，标定过程中丢过反馈也要作废。 */
@@ -463,8 +488,7 @@ void Calib_AutoPoll(void)
 
         /* ⑧ 两次取平均 + 存 Flash ---------- */
         case CALA_SAVE:
-            /* 进来先把电机停掉，等 CCR 真的清零、转子停住，再写 Flash
-             * （擦页 20~30ms 期间 ISR 进不来，电机不能带着转）*/
+            /* 停机后再等待规定时间，写页前另行确认 PWM 已停止输出。此处没有机械静止反馈判据。 */
             if (M0_Param.State != moto_Stop)
             {
                 (g_stop_reason = (g_stop_reason ? g_stop_reason : 5u), Moto_Set_State(moto_Stop));

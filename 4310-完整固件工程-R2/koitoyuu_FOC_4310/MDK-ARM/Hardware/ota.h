@@ -82,10 +82,10 @@ extern volatile uint8_t g_ota_req;
 /* 只写"请求升级"标志，不复位（调试 / 分步验证用）。返回 OTA_OK / OTA_ERR_* */
 int  Ota_SetFlag(void);
 
-/* 请求升级：停机 → 写标志 → 延时 → 复位。**不返回** */
+/* 请求升级，停机后写标志。写入失败返回，成功则延时复位。 */
 void Ota_Request(void);
 
-/* 主循环调用：检查 g_ota_req，有请求就执行（不返回） */
+/* 主循环消费 g_ota_req。无请求或写标志失败均返回。 */
 void Ota_Poll(void);
 
 /* 读一次参数区，判断是否已有有效的"请求升级"标志（调试用，不写） */

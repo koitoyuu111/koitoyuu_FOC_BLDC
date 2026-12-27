@@ -14,8 +14,7 @@
 #define CALIB_MAGIC             (0x4310C0DEu)       /* 魔数 */
 #define CALIB_VERSION           (1u)                /* 结构版本 */
 
-/* Flash 里 PI 参数的合理性窗口：反推成等效带宽再判，防坏值永久覆盖默认值
- * bw_kp = cur_kp/Ls/2π    bw_ki = cur_ki/(Rs·Ts)/2π */
+/* 预留带宽范围。Calib_Load 不用校准页中的 PI 字段覆盖运行增益。 */
 #define CALIB_BW_MIN_HZ         (10.0f)
 #define CALIB_BW_MAX_HZ         (5000.0f)
 
@@ -33,17 +32,17 @@ typedef struct
 } Calib_Data;
 
 
-/* 齿槽表：按【机械角】1024 点/转索引，有感闭环正反两趟相加平均消掉摩擦、保留齿槽。
- * 存储与 Calib_Data 共页：0x000 校准数据(32 B) / 0x040 齿槽表(1048 B)，合计 1112 B ≤ 2 KB。 */
+/* 以单圈机械角分为 1024 格，正反转均值用于减小方向相关分量。
+ * 页内偏移 0x000 为校准记录（32 B），0x040 为齿槽表（1048 B）。 */
 #define COG_FLASH_OFFSET    (0x040u)        /* 页内偏移 */
 #define COG_MAGIC           (0x434F4732u)   /* "COG2"（升级 1024 点，自动作废旧 512 点坏表） */
 #define COG_N               (1024)          /* 表长：一转 1024 点（0.35°/点，24N28P 168 次齿槽 ≈6.1 点/周期） */
 #define COG_HOLD_MS         (20)            /* 每点采样时长 ms（逐点备用） */
-#define COG_SETTLE_MAX_MS   (60)            /* 每点等稳定最长时间 ms */
+#define COG_SETTLE_MAX_MS   (60)            /* 逐点等待超过此时间后可放宽到保持角门限，单位 ms。 */
 
 #define COG_REVS            (2)             /* 每方向完整采样圈数 */
 #define COG_HOLD_IQ         (0.08f)         /* 逐点模式 Iq 垫底 A（连续扫描模式置 0，严禁削顶波形） */
-#define COG_SPIN_RPM        (30.0f)         /* rpm 标定时位置保持的等效转速参考 */
+#define COG_SPIN_RPM        (30.0f)         /* 逐点模式设置角度环阈值时的参考转速，单位 rpm。 */
 
 /* 定位判据（逐点备用） */
 #define COG_SETTLE_ANG      (0.003f)        /* rad 进入采样判据 |角误差| < 半 bin */
@@ -52,12 +51,12 @@ typedef struct
 
 #define COG_HOLD_SPD_MAX    (6.0f)          /* rpm 标定位置保持专用转速上限 */
 #define COG_SETTLE_MIN_TICK (2u)            /* 稳定需连续保持拍数（1kHz → 2 ms） */
-#define COG_POINT_MAX_TICK  (300u)          /* 每点最长 300 拍 = 300 ms */
+#define COG_POINT_MAX_TICK  (300u)          /* 保留常量。逐点等待的兜底条件实际为超过 COG_TICK_HZ 拍。 */
 
 #define COG_SAMP_WIN        (12u)           /* 采样窗（逐点备用） */
 #define COG_SAMP_MIN        (3u)            /* 每点最少有效样本数，不足时由邻点圆周插值补齐 */
 
-/* 相位超前校正：450 Hz 电流环 + 1.5 拍 PWM 等效延迟 ≈0.42 ms */
+/* 使用固定等效延时进行相位超前，不随当前 PI 带宽自动重算。 */
 #define COG_COMP_ADVANCE    (1)             /* 1 = 启用相位超前校正 */
 #define COG_COMP_DELAY_S    (0.00042f)      /* s Iq→转矩等效延迟（450 Hz 电流环匹配值） */
 #define COG_MEAN_LSB_A      (0.0001f)       /* A 正转均值缓存 1 LSB = 0.1 mA（±3.27 A 不溢出） */
@@ -93,16 +92,16 @@ uint32_t Cog_CheckSum(const Cog_Data *d);
 #define COG_ST_SPIN_F       (2u)    /* 连续扫描，正反向共用 */
 #define COG_ST_POINT        (3u)    /* 逐点定位 + 采样 */
 #define COG_ST_STOP1        (4u)    /* 正转完停 1 s */
-#define COG_ST_STOP2        (5u)    /* 反转完停 1 s */
-#define COG_ST_CALC         (6u)    /* 算表 + 写 Flash */
-#define COG_ST_DONE         (7u)    /* 成功 */
-#define COG_ST_FAIL         (8u)    /* 失败（原因看 VOFA_CogBad） */
+#define COG_ST_STOP2        (5u)    /* 反转结束后延时约 0.5 s。 */
+#define COG_ST_CALC         (6u)    /* 合并两趟数据、补缺、滤波并量化。 */
+#define COG_ST_DONE         (7u)    /* RAM 表生成完成。保存由主循环另行处理。 */
+#define COG_ST_FAIL         (8u)    /* 标定失败。Cog_Bad 反映缺格数或超时标记，不能区分全部原因。 */
 #define COG_ST_ABORT        (9u)    /* 被中止 */
 
 /**** 齿槽前馈函数 ****/
 void    Cog_Load(void);                 /* 从 Flash 读进 RAM */
 uint8_t Cog_IsValid(void);              /* 1 = 表有效 */
-void    Cog_StartAuto(uint8_t spin);    /* 启动自动标定 */
+void    Cog_StartAuto(uint8_t spin);    /* spin 非零时连续扫描，零时逐点定位。 */
 void    Cog_Abort(void);                /* 中止 */
 void    Cog_AutoPoll(void);             /* 主循环每 1 ms 调用 */
 uint8_t Cog_TakeSaveFlag(void);         /* 主循环调：1 = 有待写齿槽表 */
@@ -114,22 +113,19 @@ uint16_t Cog_Idx(void);                 /* 当前查表索引 */
 uint16_t Cog_Bin(void);                 /* 当前处理的 bin 号 0~COG_N-1 */
 uint16_t Cog_BinsCovered(void);         /* 当前方向的覆盖数快照，O(1) */
 int16_t Cog_Raw(void);                  /* 当前表项原始 int8 */
-uint8_t Cog_Bad(void);                  /* 没采到的 bin 个数 */
+uint8_t Cog_Bad(void);                  /* 缺格计数饱和到 255，扫描超时也可置为 255。 */
 float   Cog_Amp(void);                  /* 补偿峰值 A */
 
 
 /**** 函数 ****/
 
-/** @brief 上电读校准数据填进 M0_Param；读不到就保持默认值
- * @return 1 = 有效，0 = 无 */
+/* @brief 校验通过后读回电角度零点、方向并尝试载入齿槽表。返回 1 表示主记录有效。 */
 uint8_t Calib_Load(void);
 
-/** @brief 把当前校准值写进 Flash（整页擦，约 20~30 ms，须停机时调）
- * @return 1 = 成功 */
+/* @brief 停机确认后重写校准记录及齿槽表并回读比对。返回 1 表示成功。 */
 uint8_t Calib_Save(void);
 
-/** @brief 擦掉校准数据
- * @return 1 = 成功 */
+/* @brief 整页擦除，Flash 中的校准记录和齿槽表同时丢失。返回 1 表示成功。 */
 uint8_t Calib_Erase(void);
 
 /** @brief Flash 里有没有有效校准（只判断不加载）
@@ -168,13 +164,9 @@ void Calib_EncDirCheck(void);
 uint8_t Calib_IsReady(void);
 
 
-/* 一键自动标定流程（约 10 秒，非阻塞）：
- * 停机 300ms → 对齐 0.5s → 正向 100rpm 跑 1.5s 收一次 → 停机 300ms
- * → 再对齐 → 反向 −100rpm 跑 1.5s 收一次 → 停机 300ms → 取平均存 Flash
- * 进度（VOFA 校准组 ch7 = CalibResult）：
- * 0 = 没做过   1 = 成功   11~18 = 正在标定第 n 步   3 = 被拒绝
- * 20 = 失败   21 = 采样点不够   22 = 数据不合格   23 = Flash 写失败   24 = 被打断
- * ⚠ 标定期间电机会正反转各 100 rpm，须空载、台架上别放东西。 */
+/* 自动标定按正、反两趟开环运行。每趟先对齐和升频，再从 RUN 计时采样。
+ * 目标 ±100 rpm，匀速采样 1.5 s，单趟总时限 8 s。停机等待由 CALA_T_STOP_MS 控制。
+ * 组 6 的 CH3 上报进度 11～18。1 为成功，20～24 分别表示一般失败、样本不足、数据异常、写入失败和中止。 */
 
 #define CAL_FAIL_UNKNOWN    (20u)
 #define CAL_FAIL_FEWPTS     (21u)

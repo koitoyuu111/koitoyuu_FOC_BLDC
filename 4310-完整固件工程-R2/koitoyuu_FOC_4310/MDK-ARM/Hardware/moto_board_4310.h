@@ -1,3 +1,10 @@
+/*============================================================================
+ * 文件    moto_board_4310.h    4310 板级采样
+ *
+ * 函数索引
+ *   ADC_To_Ampere()                    把扣除零偏的采样差值换算成安培
+ ============================================================================*/
+
 #ifndef MOTO_BOARD_4310_H
 #define MOTO_BOARD_4310_H
 
@@ -98,6 +105,7 @@
         ( ((float)(raw) - (offset)) * ADCi_2_A * I_SENSE_SIGN * (g) )
 
 /* 码值 → 安培（零点由 Moto_Current_Offset_Calib 上电校准） */
+/* 函数名  ADC_To_Ampere()    功能  把扣除零偏的采样差值换算成安培 */
 static inline float ADC_To_Ampere(float offset, uint32_t raw)
 {
     return ((float)raw - offset) * ADCi_2_A * I_SENSE_SIGN;

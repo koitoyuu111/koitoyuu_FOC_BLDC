@@ -1,8 +1,40 @@
-/* 20 kHz 电流内环，每次 ADC 注入组完成调用一次，单轴实例。
- * 指令链：外环/手动目标 → 斜坡 → 可选参考阻尼 → 齿槽前馈 → 电流矢量限幅。
- * 反馈链：角度源 → Clarke/Park → 反馈限速 → 两轴 PI → 解耦 → 电压圆限幅。
- * 每拍最多写一次 PWM。停机和切换角度源后须复位，防止积分和滤波历史串入。
- * 局部量后缀 _a、_v、_rad、_s 分别表示安培、伏特、弧度和秒。 */
+/*============================================================================
+ * 文件    moto_current.c    有感电流环与电流零偏校准
+ * 入口    Moto_Current_Loop()
+ * ADC 每完成一组注入采样执行一次，默认周期 50 µs。
+ * Id_tgt/Iq_tgt 是目标，iq_applied_ref 是补偿和限幅后的 q 轴参考，Id/Iq 是反馈。
+ *
+ * 信号路径  Id_tgt/Iq_tgt → 参考斜坡 → 可选阻尼 → q 轴齿槽补偿 → 电流矢量限幅。
+ *           参考与反馈相减 → d/q 独立 PI → 电压前馈 → 电压矢量限幅 → PWM。
+ * 调试      组 2 的 CH3 是 Iq_tgt。要看真正送入 PI 的参考，请对照组 9 的 CH9。
+ *
+ * 函数索引
+ *   Moto_Current_Loop()              执行一拍电流闭环并在输出有效时更新 PWM
+ *   Moto_Current_SetDamping()        停机时设置手动电流参考的平滑开关
+ *   Moto_Current_GetDamping()        读取参考阻尼的配置值
+ *   Moto_Angle_Reset()               使电角度低通的上一拍历史失效
+ *   Moto_Angle_LPF()                 按转速调整低通权重并滤除电角度抖动
+ *   Cur_Slew()                       将单轴参考向目标推进一步
+ *   Cur_PI()                         由单轴电流误差计算电压指令
+ *   Moto_Current_ClearInteg()        清零 d、q 两轴电压积分状态
+ *   Moto_Current_Reset()             清理本次运行的积分、斜坡、滤波和补偿状态
+ *   Moto_Current_SetIqRef()          用给定电流初始化 q 轴斜坡状态
+ *   Cur_LimitReference()             按最大参考电流等比例缩放 dq 矢量
+ *   Cur_SelectAngle()                按角度源生成本拍的换相角和电角速度
+ *   Cur_FilterFeedback()             分别限制 d、q 轴反馈的单拍突变
+ *   Cur_RampReference()              选择对齐或运行电流并更新给定斜坡
+ *   Cur_UpdateCogging()              计算本拍要叠加的抗齿槽电流
+ *   Cur_ApplyDamping()               平滑有感手动电流模式的阶跃给定
+ *   Cur_FeedForward()                向两轴 PI 输出叠加解耦与反电势前馈
+ *   Cur_LimitVoltage()               限制总电压矢量并反算两轴积分修正
+ *   Cur_UpdateObserver()             以先前电压与本拍电流推进滑模观测器
+ *   Moto_CurrentOffsetReady()        检查采样链和电流零偏是否都已就绪
+ *   OffsetInRange()                  检查零点两侧的 ADC 余量能否覆盖设定电流
+ *   Moto_Current_Offset_Calib()      在零偏校准状态处理一拍 ADC 原始值
+ *   Moto_InvalidateCurrentOffset()   撤销旧零偏的可用标志并清空累加窗口
+ *   Moto_Calib_Restart()             在满足条件时启动新一轮电流零偏校准
+ ============================================================================*/
+
 #include "Moto_Task.h"
 #include "moto_damping.h"
 #include "Calib.h"
@@ -33,6 +65,12 @@ static float s_iq_ramp_a = 0.0f;
 static volatile uint8_t s_damping_enabled;
 static float s_id_smooth_a, s_iq_smooth_a;
 
+/***********************************************************
+ * 函数名  Moto_Current_SetDamping()
+ * @brief  停机时设置手动电流参考的平滑开关
+ * @param  enabled 为 0 旁路、1 开启。只修改 RAM。
+ * @return 1 表示已设置，非停机状态或参数不合法返回 0。
+ ***********************************************************/
 uint8_t Moto_Current_SetDamping(uint8_t enabled)
 {
     if ((enabled > 1u) || (M0_Param.State != moto_Stop)) { return 0u; }
@@ -40,6 +78,12 @@ uint8_t Moto_Current_SetDamping(uint8_t enabled)
     return 1u;
 }
 
+/***********************************************************
+ * 函数名  Moto_Current_GetDamping()
+ * @brief  读取参考阻尼的配置值
+ * @return 0 为关闭，1 为开启。
+ * @note   返回的是配置。只有有感手动电流模式实际执行平滑。
+ ***********************************************************/
 uint8_t Moto_Current_GetDamping(void)
 {
     return s_damping_enabled;
@@ -54,11 +98,24 @@ uint8_t Moto_Current_GetDamping(void)
 static float s_angle_rad;
 static uint8_t s_angle_valid;       /* 首拍不用上次停机的角度，避免跨零瞬态 */
 
+/***********************************************************
+ * 函数名  Moto_Angle_Reset()
+ * @brief  使电角度低通的上一拍历史失效
+ * 输出    下一次滤波直接采用新角度。
+ * @note   不修改编码器零点、方向或位置环的机械角。
+ ***********************************************************/
 void Moto_Angle_Reset(void)
 {
     s_angle_valid = 0u;
 }
 
+/***********************************************************
+ * 函数名  Moto_Angle_LPF()
+ * @brief  按转速调整低通权重并滤除电角度抖动
+ * @param  angle_rad 为已归一化的换相电角度，单位 rad。
+ * @return 供 Park 变换使用的电角度，单位 rad。
+ * @note   沿最短角差更新，跨越零点时避免绕行整圈。关闭滤波时原样返回。
+ ***********************************************************/
 static float Moto_Angle_LPF(float angle_rad)
 {
 #if ANG_LPF_EN
@@ -94,7 +151,12 @@ static float Moto_Angle_LPF(float angle_rad)
 #endif
 }
 
-/* 每拍最多改变 step_a，剩余差值小于一步时精确落在目标。 */
+/***********************************************************
+ * 函数名  Cur_Slew()
+ * @brief  将单轴参考向目标推进一步
+ * @param  present_a 为上拍参考，target_a 为目标，step_a 为每拍最大变化量，单位 A。
+ * @return 本拍参考，单位 A。剩余变化量不足一步时直接取目标。
+ ***********************************************************/
 static float Cur_Slew(float present_a, float target_a, float step_a)
 {
     if (present_a < target_a) {
@@ -107,22 +169,36 @@ static float Cur_Slew(float present_a, float target_a, float step_a)
     return present_a;
 }
 
-/* 误差用 A，积分状态及返回值用 V。ki 已经乘过电流采样周期。
- * 单轴限幅不能替代后续电压圆限幅，后者还要计入两轴前馈。 */
+/***********************************************************
+ * 函数名  Cur_PI()
+ * @brief  由单轴电流误差计算电压指令
+ * @param  target_a、feedback_a 为参考和实测电流。kp_v_per_a 为比例增益。
+ * @return 单轴电压，单位 V。integral_v 指向该轴独立的积分状态。
+ * @note   ki_dt_v_per_a 已包含采样周期，不能重复乘 dt。voltage_limit_v 为单轴限值。
+ ***********************************************************/
 static float Cur_PI(float target_a, float feedback_a, float kp_v_per_a, float ki_dt_v_per_a,
                     float *integral_v, float voltage_limit_v)
 {
     return foc_pi(target_a - feedback_a, kp_v_per_a, ki_dt_v_per_a, integral_v, voltage_limit_v);
 }
 
-/* @brief 只清 d/q 积分累加值（不清目标、不动 Ud/Uq） */
+/***********************************************************
+ * 函数名  Moto_Current_ClearInteg()
+ * @brief  清零 d、q 两轴电压积分状态
+ * 输出    只写 cur_i_d 和 cur_i_q，不清给定、反馈历史或 Ud/Uq。
+ ***********************************************************/
 void Moto_Current_ClearInteg(void)
 {
     M0_Param.cur_i_d = 0.0f;
     M0_Param.cur_i_q = 0.0f;
 }
 
-/* 复位运行历史，不修改用户选择的阻尼开关，也不清除已经冻结的捕获。 */
+/***********************************************************
+ * 函数名  Moto_Current_Reset()
+ * @brief  清理本次运行的积分、斜坡、滤波和补偿状态
+ * 输出    清除输出电压与观测器输入历史，终止尚未完成的录波。
+ * @note   已冻结记录和阻尼开关保留。此函数本身不操作定时器。
+ ***********************************************************/
 void Moto_Current_Reset(void)
 {
     Moto_Current_ClearInteg();
@@ -151,14 +227,25 @@ void Moto_Current_Reset(void)
     Moto_Angle_Reset();
 }
 
-/* 无感切换时将斜坡锚定到已有 q 轴电流，下一拍从该值继续。 */
+/***********************************************************
+ * 函数名  Moto_Current_SetIqRef()
+ * @brief  用给定电流初始化 q 轴斜坡状态
+ * @param  iq_a 为交接时的电流，单位 A。非有限输入按零处理。
+ * 输出    写入 s_iq_ramp_a，不直接写入 PWM。
+ ***********************************************************/
 void Moto_Current_SetIqRef(float iq_a)
 {
     if (!isfinite(iq_a)) { iq_a = 0.0f; }
     s_iq_ramp_a = iq_a;
 }
 
-/* 补偿和斜坡叠加后统一限制参考矢量，保留 d/q 方向。 */
+/***********************************************************
+ * 函数名  Cur_LimitReference()
+ * @brief  按最大参考电流等比例缩放 dq 矢量
+ * @param  id_a、iq_a 分别指向 d、q 轴电流参考，单位 A。
+ * 输出    原地更新两轴。矢量未超出 CUR_TGT_MAX_A 时保持不变。
+ * @note   对补偿叠加后的总参考限幅，保持电流方向。
+ ***********************************************************/
 static void Cur_LimitReference(float* id_a, float* iq_a)
 {
     const float magnitude_sq_a2 = (*id_a) * (*id_a) + (*iq_a) * (*iq_a);
@@ -170,7 +257,13 @@ static void Cur_LimitReference(float* id_a, float* iq_a)
     }
 }
 
-/* 选择换相角。测速拟合和位置环的机械角补偿均不进入 Park 变换。 */
+/***********************************************************
+ * 函数名  Cur_SelectAngle()
+ * @brief  按角度源生成本拍的换相角和电角速度
+ * @param  dt_s 为电流周期，单位 s。
+ * 输出    写入 wt（rad）和 w（rad/s），开环时同时推进启动阶段。
+ * @note   编码器路径用电角度低通，无感路径扣除零偏和切换对齐差，开环路径积分。
+ ***********************************************************/
 static void Cur_SelectAngle(float dt_s)
 {
     if (M0_Param.cur_ang_src == CUR_ANG_ENC)
@@ -186,7 +279,7 @@ static void Cur_SelectAngle(float dt_s)
     }
     else if (M0_Param.cur_ang_src == CUR_ANG_SMO)
     {
-        /* SMO 观测角闭环（第二阶段，起 0x67 切入） */
+        /* 使用观测角，扣除静态偏置和切换对齐量。 */
         float angle_rad = SMO.theta_e - M0_Param.smo_zero_off - g_sl_align_off;
         angle_rad = foc_wrap_2pi(angle_rad);
 
@@ -234,7 +327,12 @@ static void Cur_SelectAngle(float dt_s)
     }
 }
 
-/* 在 dq 坐标中限制采样突变。首拍建立历史，停机后重新建立。 */
+/***********************************************************
+ * 函数名  Cur_FilterFeedback()
+ * @brief  分别限制 d、q 轴反馈的单拍突变
+ * 输出    更新 Id、Iq 及对应历史，单位 A。
+ * @note   首拍直接建立历史。限幅针对反馈跳变，与目标电流斜坡分开。
+ ***********************************************************/
 static void Cur_FilterFeedback(void)
 {
     float limit_a = CUR_I_SLEW_A_PER_TICK;
@@ -251,7 +349,13 @@ static void Cur_FilterFeedback(void)
     s_feedback_valid = 1u;
 }
 
-/* 速度模式由速度 PI 直接给定。位置、力矩和开环模式保留原电流斜率限制。 */
+/***********************************************************
+ * 函数名  Cur_RampReference()
+ * @brief  选择对齐或运行电流并更新给定斜坡
+ * @param  step_a 为一拍允许的电流变化，单位 A。
+ * 输出    写入 s_id_ramp_a 和 s_iq_ramp_a。
+ * @note   速度与无感速度模式直接采用选定参考。位置和手动电流模式保留斜坡。
+ ***********************************************************/
 static void Cur_RampReference(float step_a)
 {
     float id_ref_a, iq_ref_a;
@@ -277,8 +381,12 @@ static void Cur_RampReference(float step_a)
     }
 }
 
-/* 有效表由 Cog_Comp 查表。手动开关在 10 ms 内渐变；失去适用条件时
- * 立即撤销前馈，防止在标定时把已有补偿再次写进新表。 */
+/***********************************************************
+ * 函数名  Cur_UpdateCogging()
+ * @brief  计算本拍要叠加的抗齿槽电流
+ * 输出    写入 cog_comp，单位 A。此处不直接更改 Iq_tgt。
+ * @note   手动开关按 10 ms 渐变。离开适用模式或进入齿槽标定时立即撤销。
+ ***********************************************************/
 static void Cur_UpdateCogging(void)
 {
 #if COG_ENABLE
@@ -301,7 +409,13 @@ static void Cur_UpdateCogging(void)
 #endif
 }
 
-/* 仅平滑有感力矩模式的手动给定，不平滑反馈和齿槽前馈。 */
+/***********************************************************
+ * 函数名  Cur_ApplyDamping()
+ * @brief  平滑有感手动电流模式的阶跃给定
+ * @param  id_a、iq_a 指向斜坡后的参考，单位 A。
+ * 输出    原地返回本拍平滑值。未满足条件时保持输入。
+ * @note   在加入齿槽电流之前调用，避免滤掉补偿信号。
+ ***********************************************************/
 static void Cur_ApplyDamping(float *id_a, float *iq_a)
 {
     if ((s_damping_enabled != 0u) && (M0_Param.Mode == Current_Mode) &&
@@ -316,7 +430,13 @@ static void Cur_ApplyDamping(float *id_a, float *iq_a)
     }
 }
 
-/* 电压前馈使用限幅后的电流参考，补偿交叉耦合和反电势。 */
+/***********************************************************
+ * 函数名  Cur_FeedForward()
+ * @brief  向两轴 PI 输出叠加解耦与反电势前馈
+ * @param  id_ref_a、iq_ref_a 为矢量限幅后的两轴参考，单位 A。
+ * 输出    按电角速度和电机模型修正 Ud、Uq，单位 V。
+ * @note   CUR_FF_ENABLE 关闭时不修改输出。
+ ***********************************************************/
 static void Cur_FeedForward(float id_ref_a, float iq_ref_a)
 {
 #if CUR_FF_ENABLE
@@ -331,7 +451,12 @@ static void Cur_FeedForward(float id_ref_a, float iq_ref_a)
 #endif
 }
 
-/* 对 PI 与前馈的总输出做圆形限幅，把饱和电压差反算回两轴积分器。 */
+/***********************************************************
+ * 函数名  Cur_LimitVoltage()
+ * @brief  限制总电压矢量并反算两轴积分修正
+ * @param  voltage_limit_v 为母线配置电压除以 √3，单位 V。
+ * 输出    原地更新 Ud、Uq、cur_umag。超限时按缩放前后的差值修正积分器。
+ ***********************************************************/
 static void Cur_LimitVoltage(float voltage_limit_v)
 {
     float magnitude_v, scale;
@@ -348,7 +473,13 @@ static void Cur_LimitVoltage(float voltage_limit_v)
     M0_Param.cur_umag = magnitude_v;
 }
 
-/* 用上拍电压更新观测器。0x5C 请求的偏置试验只在观测器开启时累计。 */
+/***********************************************************
+ * 函数名  Cur_UpdateObserver()
+ * @brief  以先前电压与本拍电流推进滑模观测器
+ * @param  dt_s 为电流周期，单位 s。
+ * 输出    观测开启时更新 SMO 和下一拍使用的 αβ 电压缓存。
+ * @note   有零偏请求时累加角差，达到 SMO_BIAS_TICKS 后更新偏置。
+ ***********************************************************/
 static void Cur_UpdateObserver(float dt_s)
 {
     if (M0_Param.smo_en != 0u)
@@ -358,7 +489,7 @@ static void Cur_UpdateObserver(float dt_s)
         s_prev_alpha_v = M0_Param.Ualpha;
         s_prev_beta_v = M0_Param.Ubeta;
 
-        /* SMO 零偏校准（0x5C 触发）：恒速下累计 2s 的 (θ̂−wt) 均值 */
+        /* 0x5C 请求后累计角差。建议恒速采集，此处按样本数结束，不判断是否匀速。 */
         if (M0_Param.smo_cal_on != 0u)
         {
             float error_rad = SMO.theta_e - M0_Param.wt;
@@ -376,7 +507,13 @@ static void Cur_UpdateObserver(float dt_s)
     }
 }
 
-/* 电流环唯一入口，每个有效控制拍执行一次。保护失败时禁止继续调制。 */
+/***********************************************************
+ * 函数名  Moto_Current_Loop()
+ * @brief  执行一拍电流闭环并在输出有效时更新 PWM
+ * @param  从 M0_Param 读取目标、母线配置和增益，从编码器与 ADC 取得反馈。
+ * 输出    正常时更新 Ud、Uq、占空比及捕获数据，随后推进观测器。
+ * @note   角度源为编码器时要求标定有效且反馈健康。数值异常走停机原因 8。
+ ***********************************************************/
 void Moto_Current_Loop(void)
 {
     const float dt_s = M0_Param.Ts;
@@ -418,6 +555,7 @@ void Moto_Current_Loop(void)
     Cur_UpdateCogging();
     id_ref_a = s_id_ramp_a;
     iq_ref_a = s_iq_ramp_a;
+    /* 阻尼只处理给定分量。随后叠加齿槽电流，避免给标定表引入额外相位滞后。 */
     Cur_ApplyDamping(&id_ref_a, &iq_ref_a);
     iq_ref_a += M0_Param.cog_comp;
     if (!isfinite(id_ref_a) || !isfinite(iq_ref_a)) {
@@ -427,10 +565,12 @@ void Moto_Current_Loop(void)
     Cur_LimitReference(&id_ref_a, &iq_ref_a);
     M0_Param.iq_applied_ref = iq_ref_a;
 
+    /* 两轴共享增益但分别保存积分电压。这里的 cur_ki 已乘过电流周期。 */
     M0_Param.Ud = Cur_PI(id_ref_a, M0_Param.Id, M0_Param.cur_kp, M0_Param.cur_ki,
                          &M0_Param.cur_i_d, voltage_limit_v);
     M0_Param.Uq = Cur_PI(iq_ref_a, M0_Param.Iq,
                          M0_Param.cur_kp, M0_Param.cur_ki, &M0_Param.cur_i_q, voltage_limit_v);
+    /* 单轴 PI 限幅无法约束合成矢量。前馈也会占用母线电压裕量，故在叠加后再限幅。 */
     Cur_FeedForward(id_ref_a, iq_ref_a);
     Cur_LimitVoltage(voltage_limit_v);
     /* 饱和保护只约束有效数值。遇到非有限输出时禁止转换为定时器计数。 */
@@ -446,18 +586,35 @@ void Moto_Current_Loop(void)
     Cur_UpdateObserver(dt_s);
 }
 
+/***********************************************************
+ * 函数名  Moto_CurrentOffsetReady()
+ * @brief  检查采样链和电流零偏是否都已就绪
+ * @return 两者同时有效返回 1，否则返回 0。
+ * @note   与编码器电角度标定标志 calib_ok 分开判断。
+ ***********************************************************/
 uint8_t Moto_CurrentOffsetReady(void)
 {
     return (uint8_t)((s_offset_ready != 0u) && (Moto_SamplingReady() != 0u));
 }
 
-/* 用当前板级增益检查零点两侧能否覆盖已配置的电流参考范围。 */
+/***********************************************************
+ * 函数名  OffsetInRange()
+ * @brief  检查零点两侧的 ADC 余量能否覆盖设定电流
+ * @param  offset 为平均零偏原码，gain 为该相增益修正系数。
+ * @return 两侧都能覆盖 CUR_TGT_MAX_A 时返回 1，否则返回 0。
+ ***********************************************************/
 static uint8_t OffsetInRange(float offset, float gain)
 {
     float margin = CUR_TGT_MAX_A / (ADCi_2_A * gain);
     return (uint8_t)((offset >= margin) && (offset <= ADC_MaxVal - margin));
 }
 
+/***********************************************************
+ * 函数名  Moto_Current_Offset_Calib()
+ * @brief  在零偏校准状态处理一拍 ADC 原始值
+ * 输出    窗口完整且各相合格才发布零偏。成功以原因 6 停机，异常以原因 9 停机。
+ * @note   默认 500 拍。Board3 只校准 A、B 两相，C 相由两相电流重构。
+ ***********************************************************/
 void Moto_Current_Offset_Calib(void)
 {
     const uint32_t raw_a = ADC_Get_I_A();
@@ -499,7 +656,11 @@ invalid:
     Moto_Set_State(moto_Stop);
 }
 
-/* 停止采样或重新校准时撤销旧结果，禁止跨初始化复用。 */
+/***********************************************************
+ * 函数名  Moto_InvalidateCurrentOffset()
+ * @brief  撤销旧零偏的可用标志并清空累加窗口
+ * 输出    清零计数及各相累加器，保留上次发布的码值供诊断。
+ ***********************************************************/
 void Moto_InvalidateCurrentOffset(void)
 {
     s_offset_ready = 0u;
@@ -511,7 +672,12 @@ void Moto_InvalidateCurrentOffset(void)
 #endif
 }
 
-/* 仅在停机时启动。先清本次测量的私有状态，最后发布 Calib，避免首拍竞争。 */
+/***********************************************************
+ * 函数名  Moto_Calib_Restart()
+ * @brief  在满足条件时启动新一轮电流零偏校准
+ * 输出    先清空旧窗口，再切换到 moto_Calib。
+ * @note   非停机、采样链未就绪或已有停止请求时直接返回。
+ ***********************************************************/
 void Moto_Calib_Restart(void)
 {
     if ((M0_Param.State != moto_Stop) || (Moto_SamplingReady() == 0u) ||

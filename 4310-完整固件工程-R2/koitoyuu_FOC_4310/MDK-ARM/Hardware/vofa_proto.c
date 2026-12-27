@@ -1,3 +1,18 @@
+/*============================================================================
+ * 文件    vofa_proto.c    命令解析和浮点组帧
+ *
+ * 函数索引
+ *   Vofa_ProtoStopPending()            检查独立停止请求
+ *   Vofa_ProtoHasCmd()                 查询是否有命令等待处理
+ *   Vofa_Publish()                     优先发布停止请求并校验普通命令
+ *   Vofa_Parse()                       推进单个接收器的字节状态机
+ *   Vofa_ProtoRxByte()                 解析 USB 输入
+ *   Vofa_ProtoRxUartByte()             解析 UART 输入
+ *   Vofa_ProtoRxReset()                重置接收状态
+ *   Vofa_ProtoTakeCmd()                取出优先停止命令或队首命令
+ *   Vofa_ProtoBuildFrame()             按 JustFloat 布局填充一帧
+ ============================================================================*/
+
 #include "vofa_proto.h"
 
 #include <string.h>
@@ -29,16 +44,19 @@ static uint8_t s_head;
 static volatile uint8_t s_count;
 static volatile uint8_t s_stop;
 
+/* 函数名  Vofa_ProtoStopPending()    功能  检查独立停止请求 */
 uint8_t Vofa_ProtoStopPending(void)
 {
     return s_stop;
 }
 
+/* 函数名  Vofa_ProtoHasCmd()    功能  查询是否有命令等待处理 */
 uint8_t Vofa_ProtoHasCmd(void)
 {
     return (uint8_t)(s_stop != 0u || s_count != 0u);
 }
 
+/* 函数名  Vofa_Publish()    功能  优先发布停止请求并校验普通命令 */
 static void Vofa_Publish(const Vofa_Rx *rx)
 {
     uint32_t bits;
@@ -79,6 +97,7 @@ static void Vofa_Publish(const Vofa_Rx *rx)
     g_vofa_proto.cmd_cnt++;
 }
 
+/* 函数名  Vofa_Parse()    功能  推进单个接收器的字节状态机 */
 static void Vofa_Parse(Vofa_Rx *rx, uint8_t b)
 {
     switch (rx->state)
@@ -114,14 +133,18 @@ static void Vofa_Parse(Vofa_Rx *rx, uint8_t b)
     }
 }
 
+/* 函数名  Vofa_ProtoRxByte()    功能  解析 USB 输入 */
 void Vofa_ProtoRxByte(uint8_t b)     { Vofa_Parse(&s_usb, b); }
+/* 函数名  Vofa_ProtoRxUartByte()    功能  解析 UART 输入 */
 void Vofa_ProtoRxUartByte(uint8_t b) { Vofa_Parse(&s_uart, b); }
 
+/* 函数名  Vofa_ProtoRxReset()    功能  重置接收状态 */
 void Vofa_ProtoRxReset(void)
 {
     s_usb.state = s_uart.state = 0u;
 }
 
+/* 函数名  Vofa_ProtoTakeCmd()    功能  取出优先停止命令或队首命令 */
 uint8_t Vofa_ProtoTakeCmd(uint8_t *cmd_id, float *value)
 {
     if (s_stop != 0u)
@@ -151,6 +174,7 @@ uint8_t Vofa_ProtoTakeCmd(uint8_t *cmd_id, float *value)
  *  用 memcpy 而不是 float 指针强转：目标缓冲是 uint8_t 数组、对齐只有 1，
  *  Cortex-M4 上按 float 访问可能触发非对齐访问异常。
  * ==========================================================================*/
+/* 函数名  Vofa_ProtoBuildFrame()    功能  按 JustFloat 布局填充一帧 */
 void Vofa_ProtoBuildFrame(uint8_t *dst, const float *ch)
 {
     if (dst == 0 || ch == 0) { return; }

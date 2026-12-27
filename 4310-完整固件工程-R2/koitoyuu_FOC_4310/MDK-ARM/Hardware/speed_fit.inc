@@ -1,3 +1,26 @@
+/*============================================================================
+ * 文件    speed_fit.inc    编码器拟合、自检与齿槽参数
+ *
+ * 函数索引
+ *   Fit_Valid()                        检查谐波系数的有效范围
+ *   Fit_Page()                         按页号定位拟合记录
+ *   Fit_Write()                        写入指定槽位并报告结果
+ *   Fit_ReadSlot()                     校验槽位并解码兼容记录
+ *   Fit_Apply()                        用系数建立机械角误差表
+ *   Fit_Load()                         选择有效记录载入 RAM
+ *   Fit_Match()                        比较已保存记录和当前系数与方向
+ *   Fit_Save()                         保存拟合系数到备用页
+ *   Fit_Tag()                          生成系数摘要
+ *   Fit_Health()                       采集编码器健康计数快照
+ *   Fit_TestStart()                    停机时记录自检起点
+ *   Vofa_EncoderTestPoll()             轮询并记录自检终点
+ *   Fit_TestReply()                    组装自检结果
+ *   Fit_CogStatus()                    组装齿槽参数状态
+ *   Fit_CogSet()                       解码补偿比例和延时
+ *   Fit_Status()                       打包拟合状态与诊断量
+ *   Fit_Command()                      分发拟合、开关及自检命令
+ ============================================================================*/
+
 /* 主循环计算有符号角误差（度），各阶贡献为复系数乘 exp(i·n·θ) 的实部。
  * 不参与换相。兼容旧记录，读取时不回写 Flash。 */
 #define FIT_MAGIC 0x33464954u
@@ -21,6 +44,7 @@ typedef char FitRecordSize[(sizeof(FitRecord)==80u && sizeof(FitLegacy)==40u)?1:
 static float fit_ram[FIT_COUNT],fit_stage[FIT_COUNT];
 static uint32_t fit_time,fit_tag,fit_seq;
 static uint8_t fit_page,fit_error,fit_next;
+/* 函数名  Fit_Valid()    功能  检查谐波系数的有效范围 */
 static uint8_t Fit_Valid(const float *c)
 {
     float total=0;
@@ -39,15 +63,19 @@ static uint8_t Fit_Valid(const float *c)
 }
 #ifdef TUNE_SIM
 static FitRecord fit_sim[2];
+/* 函数名  Fit_Page()    功能  按页号定位拟合记录 */
 static const FitRecord *Fit_Page(uint8_t p){return &fit_sim[p-FIT_A];}
+/* 函数名  Fit_Write()    功能  写入指定槽位并报告结果 */
 static uint8_t Fit_Write(uint8_t p,const FitRecord *r) {
     memcpy(&fit_sim[p-FIT_A],r,tune_fail?16:sizeof(*r));
     return !tune_fail;
 }
 #else
+/* 函数名  Fit_Page()    功能  按页号定位拟合记录 */
 static const FitRecord *Fit_Page(uint8_t p){
     return (const FitRecord *)(FLASH_BASE+(uint32_t)p*2048u);
 }
+/* 函数名  Fit_Write()    功能  写入指定槽位并报告结果 */
 static uint8_t Fit_Write(uint8_t p,const FitRecord *r){
     FLASH_EraseInitTypeDef e={0};
     uint32_t err=0,i=0;
@@ -66,6 +94,7 @@ static uint8_t Fit_Write(uint8_t p,const FitRecord *r){
 }
 #endif
 
+/* 函数名  Fit_ReadSlot()    功能  校验槽位并解码兼容记录 */
 static uint8_t Fit_ReadSlot(uint8_t p,FitRecord *r){
     FitLegacy old;
     memcpy(r,Fit_Page(p),sizeof(*r));
@@ -81,6 +110,7 @@ static uint8_t Fit_ReadSlot(uint8_t p,FitRecord *r){
     r->dir=old.dir;
     return Fit_Valid(r->c);
 }
+/* 函数名  Fit_Apply()    功能  用系数建立机械角误差表 */
 static void Fit_Apply(const float *c,int dir){
     uint32_t j,k;
     uint8_t any=0;
@@ -109,6 +139,7 @@ static void Fit_Apply(const float *c,int dir){
     g_enc.fit_lut[ENC_FIT_N]=g_enc.fit_lut[0];
     g_enc.fit_ready=1;
 }
+/* 函数名  Fit_Load()    功能  选择有效记录载入 RAM */
 static void Fit_Load(void){
     uint8_t p;
     FitRecord r;
@@ -122,11 +153,13 @@ static void Fit_Load(void){
         Fit_Apply(r.c,r.dir);
     else Fit_Apply(NULL,0);
 }
+/* 函数名  Fit_Match()    功能  比较已保存记录和当前系数与方向 */
 static uint8_t Fit_Match(void){
     FitRecord r;
     return fit_page && Fit_ReadSlot(fit_page,&r) && r.dir==M0_Param.enc_dir &&
         !memcmp(fit_ram,r.c,sizeof(fit_ram));
 }
+/* 函数名  Fit_Save()    功能  保存拟合系数到备用页 */
 static uint8_t Fit_Save(void){
     FitRecord r,check;
     uint8_t p=fit_page==FIT_A?FIT_B:FIT_A;
@@ -137,8 +170,10 @@ static uint8_t Fit_Save(void){
     if(!Fit_Write(p,&r)||!Fit_ReadSlot(p,&check)||memcmp(&r,&check,sizeof(r)))return 0;
     fit_page=p;fit_seq=r.seq;return 1;
 }
+/* 函数名  Fit_Tag()    功能  生成系数摘要 */
 static uint32_t Fit_Tag(const float *c){return Tune_Crc(c,sizeof(fit_ram))&TUNE_MASK;}
 /* 自检快照只读，只有通过校验的 DMA 样本才增加有效采样计数。 */
+/* 函数名  Fit_Health()    功能  采集编码器健康计数快照 */
 static void Fit_Health(uint32_t *w){
     uint32_t mask=__get_PRIMASK();
     uint32_t stopped=Tune_Stopped();
@@ -152,6 +187,7 @@ static void Fit_Health(uint32_t *w){
 /* 非阻塞采集自检，不改变 PWM、编码器配置、PI 或 Flash。
  * 用独立序号区分本次测试与旧快照。 */
 static uint32_t enc_test_begin[13],enc_test_end[13],enc_test_token,enc_test_state;
+/* 函数名  Fit_TestStart()    功能  停机时记录自检起点 */
 static void Fit_TestStart(float v){
     if(!(v>=1 && v<=16777215.0f) || (float)(uint32_t)v!=v)return;
     if(!Tune_Stopped())return;
@@ -159,6 +195,7 @@ static void Fit_TestStart(float v){
     Fit_Health(enc_test_begin);
     enc_test_state=1;
 }
+/* 函数名  Vofa_EncoderTestPoll()    功能  轮询并记录自检终点 */
 void Vofa_EncoderTestPoll(void){
     if(enc_test_state!=1)return;
     uint32_t elapsed=HAL_GetTick()-enc_test_begin[5];
@@ -174,12 +211,14 @@ void Vofa_EncoderTestPoll(void){
         enc_test_begin[10]==enc_test_end[10];
     enc_test_state=ok?2u:3u;
 }
+/* 函数名  Fit_TestReply()    功能  组装自检结果 */
 static void Fit_TestReply(uint32_t *w){
     const uint32_t *snap=w[2]==200u?enc_test_begin:enc_test_end;
     w[3]=enc_test_token;
     w[4]=snap[4] | (enc_test_state<<8);
     memcpy(w+5,snap+5,7*sizeof(uint32_t));
 }
+/* 函数名  Fit_CogStatus()    功能  组装齿槽参数状态 */
 static void Fit_CogStatus(uint32_t *w){
     w[3]=KOITOYUU_APP_VERSION;
     w[4]=Tune_Stopped() | (Cog_IsValid()?2u:0u) | (M0_Param.cog_en?4u:0u);
@@ -189,6 +228,7 @@ static void Fit_CogStatus(uint32_t *w){
     w[8]=M0_Param.cog_friction_valid;
     w[11]=w[5]*1024u+w[6];
 }
+/* 函数名  Fit_CogSet()    功能  解码补偿比例和延时 */
 static void Fit_CogSet(float v){
     uint32_t packed;
     tune_tx=fit_next=0;
@@ -199,6 +239,7 @@ static void Fit_CogSet(float v){
     M0_Param.cog_permille=packed/1024u;
     M0_Param.cog_delay_us=packed%1024u;
 }
+/* 函数名  Fit_Status()    功能  打包拟合状态与诊断量 */
 static void Fit_Status(uint32_t *w){
     w[3]=KOITOYUU_APP_VERSION;
     w[4]=(Tune_Stopped()?1u:0u)|(g_enc.fit_ready?2u:0u)|(g_enc.fit_on?4u:0u)|
@@ -211,6 +252,7 @@ static void Fit_Status(uint32_t *w){
     if(pos<FIT_COUNT)memcpy(w+7,fit_ram+pos,pos==12?8:16);
     w[11]=Fit_Tag(fit_ram);
 }
+/* 函数名  Fit_Command()    功能  分发拟合、开关及自检命令 */
 static void Fit_Command(uint8_t id,float v){
     uint8_t next=fit_next;
     uint32_t arg,now=HAL_GetTick();

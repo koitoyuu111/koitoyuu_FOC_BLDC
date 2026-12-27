@@ -1,3 +1,25 @@
+/*============================================================================
+ * 文件    Stspin32G4.c    驱动芯片配置与诊断
+ *
+ * 函数索引
+ *   Stspin_Remaining()                 计算本次初始化剩余时间
+ *   Stspin_Wait()                      在时间预算内等待
+ *   Stspin_I2cRecover()                尝试恢复 I²C 总线
+ *   Stspin_RecordErr()                 记录故障阶段与底层错误
+ *   Stspin_ReadReg()                   读取单个寄存器
+ *   Stspin_WriteReg()                  写入单个寄存器
+ *   Stspin_ReadRegRetry()              带重试读取寄存器
+ *   Stspin_WriteRegRetry()             带重试写入寄存器
+ *   Stspin_Unlock()                    请求解锁受保护寄存器
+ *   Stspin_Lock()                      请求锁定配置
+ *   Stspin_ClearFault()                发送清故障请求
+ *   Stspin_EnsureLocked()              在退出路径尝试重新上锁
+ *   Stspin_UnlockAndVerify()           解锁并读回验证
+ *   Stspin_WriteVccVal()               修改供电配置字段
+ *   Stspin_SetVcc()                    解锁、配置供电并恢复锁定
+ *   Stspin_Init()                      执行驱动初始化并报告终检结果
+ ============================================================================*/
+
 #include "Stspin32G4.h"
 
 #include <string.h>
@@ -38,6 +60,7 @@ Stspin_Diag_t     Stspin_Diag;
 /* 仅主循环执行驱动初始化。所有阶段共用起点，无符号减法允许 tick 回绕。
  * budget 为 0 时表示初始化之外的常规寄存器访问。 */
 static uint32_t s_init_start, s_budget_ms;
+/* 函数名  Stspin_Remaining()    功能  计算本次初始化剩余时间 */
 static uint32_t Stspin_Remaining(void)
 {
     uint32_t elapsed;
@@ -46,12 +69,14 @@ static uint32_t Stspin_Remaining(void)
     return elapsed < s_budget_ms ? s_budget_ms - elapsed : 0u;
 }
 
+/* 函数名  Stspin_Wait()    功能  在时间预算内等待 */
 static void Stspin_Wait(uint32_t delay)
 {
     uint32_t left = Stspin_Remaining();
     if (left != 0u) { HAL_Delay(delay < left ? delay : left); }
 }
 
+/* 函数名  Stspin_I2cRecover()    功能  尝试恢复 I²C 总线 */
 static void Stspin_I2cRecover(void)
 {
     if (Stspin_Remaining() == 0u) { return; }
@@ -110,6 +135,7 @@ static void Stspin_I2cRecover(void)
 #endif
 }
 
+/* 函数名  Stspin_RecordErr()    功能  记录故障阶段与底层错误 */
 static void Stspin_RecordErr(uint8_t detail_err, HAL_StatusTypeDef hal_st,
                              uint8_t reg, uint8_t wr_val, uint8_t rd_val)
 {
@@ -130,6 +156,7 @@ static void Stspin_RecordErr(uint8_t detail_err, HAL_StatusTypeDef hal_st,
 /* ============================================================================
  *  底层读写
  * ==========================================================================*/
+/* 函数名  Stspin_ReadReg()    功能  读取单个寄存器 */
 HAL_StatusTypeDef Stspin_ReadReg(uint8_t reg, uint8_t* val)
 {
     uint32_t left = Stspin_Remaining();
@@ -140,6 +167,7 @@ HAL_StatusTypeDef Stspin_ReadReg(uint8_t reg, uint8_t* val)
     return Stspin_Remaining() ? result : HAL_TIMEOUT;
 }
 
+/* 函数名  Stspin_WriteReg()    功能  写入单个寄存器 */
 HAL_StatusTypeDef Stspin_WriteReg(uint8_t reg, uint8_t val)
 {
     uint32_t left = Stspin_Remaining();
@@ -150,6 +178,7 @@ HAL_StatusTypeDef Stspin_WriteReg(uint8_t reg, uint8_t val)
     return Stspin_Remaining() ? result : HAL_TIMEOUT;
 }
 
+/* 函数名  Stspin_ReadRegRetry()    功能  带重试读取寄存器 */
 static HAL_StatusTypeDef Stspin_ReadRegRetry(uint8_t reg, uint8_t* val,
                                              uint8_t max_tries, uint8_t err_code)
 {
@@ -174,6 +203,7 @@ static HAL_StatusTypeDef Stspin_ReadRegRetry(uint8_t reg, uint8_t* val,
     return st;
 }
 
+/* 函数名  Stspin_WriteRegRetry()    功能  带重试写入寄存器 */
 static HAL_StatusTypeDef Stspin_WriteRegRetry(uint8_t reg, uint8_t val,
                                               uint8_t max_tries, uint8_t err_code)
 {
@@ -199,24 +229,28 @@ static HAL_StatusTypeDef Stspin_WriteRegRetry(uint8_t reg, uint8_t val,
 }
 
 /* 解锁：LOCK = 0x5A（NLOCK=0x5 / LOCK=0xA 互为反码） */
+/* 函数名  Stspin_Unlock()    功能  请求解锁受保护寄存器 */
 HAL_StatusTypeDef Stspin_Unlock(void)
 {
     return Stspin_WriteReg(STSPIN_REG_LOCK, STSPIN_LOCK_UNLOCK);
 }
 
 /* 上锁：恢复"受保护寄存器只读 + 栅极可输出"。忘了这步 = 栅极永远不出力 */
+/* 函数名  Stspin_Lock()    功能  请求锁定配置 */
 HAL_StatusTypeDef Stspin_Lock(void)
 {
     return Stspin_WriteReg(STSPIN_REG_LOCK, STSPIN_LOCK_LOCK);
 }
 
 /* 清所有锁存故障（CLEAR 写 0xFF）。上电必须清，否则驱动一直锁死 */
+/* 函数名  Stspin_ClearFault()    功能  发送清故障请求 */
 HAL_StatusTypeDef Stspin_ClearFault(void)
 {
     return Stspin_WriteReg(STSPIN_REG_CLEAR, 0xFFu);
 }
 
 /* 退出前确保芯片已重新上锁，避免异常路径遗留解锁态（栅极永久拉低） */
+/* 函数名  Stspin_EnsureLocked()    功能  在退出路径尝试重新上锁 */
 static void Stspin_EnsureLocked(void)
 {
     uint8_t i;
@@ -229,6 +263,7 @@ static void Stspin_EnsureLocked(void)
 }
 
 /* 解锁并立即回读 STATUS，确认 bit7 (LOCK) 确实清零 */
+/* 函数名  Stspin_UnlockAndVerify()    功能  解锁并读回验证 */
 static HAL_StatusTypeDef Stspin_UnlockAndVerify(void)
 {
     uint8_t attempt;
@@ -272,6 +307,7 @@ static HAL_StatusTypeDef Stspin_UnlockAndVerify(void)
  *  VCC 输出电压
  * ==========================================================================*/
 /* 读改写：设定 VCC_VAL 两位，同时确保内部 buck (VCC_DIS=0) 与 3.3V LDO (REG3V3_DIS=0) 开启 */
+/* 函数名  Stspin_WriteVccVal()    功能  修改供电配置字段 */
 HAL_StatusTypeDef Stspin_WriteVccVal(uint8_t vcc_val)
 {
     uint8_t reg = 0u;
@@ -285,6 +321,7 @@ HAL_StatusTypeDef Stspin_WriteVccVal(uint8_t vcc_val)
 }
 
 /* 便利封装：解锁 → 写 → 上锁（无论成败都要上锁） */
+/* 函数名  Stspin_SetVcc()    功能  解锁、配置供电并恢复锁定 */
 HAL_StatusTypeDef Stspin_SetVcc(uint8_t vcc_val)
 {
     HAL_StatusTypeDef st;
@@ -308,6 +345,7 @@ HAL_StatusTypeDef Stspin_SetVcc(uint8_t vcc_val)
  *    ① 上电必须先清故障，否则栅极驱动一直锁死，MCU 侧 PWM 波形全好但电机不响应
  *    ② 解锁期间六路栅极被硬件强制拉低，任何成功或失败路径退出前都必须把锁上好
  * ==========================================================================*/
+/* 函数名  Stspin_Init()    功能  执行驱动初始化并报告终检结果 */
 HAL_StatusTypeDef Stspin_Init(void)
 {
     uint32_t t_start;

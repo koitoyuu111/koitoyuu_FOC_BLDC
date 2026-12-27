@@ -139,17 +139,17 @@
 
 /* VOFA 显示组：按子系统分类，12 通道/组，0x31 发 0~11 切换 */
 #define VOFA_GRP_VF             (0u)    /* V/F 开环：电频率/设定转速/实测/wt/三相电流/Id/Iq/Uq/|U|/阶段 */
-#define VOFA_GRP_IF             (1u)    /* I/F 开环：目标转速/实测/if_iq/Iq/Id/wt/编码器角/E_mag/n̂/|U|/升频 */
+#define VOFA_GRP_IF             (1u)    /* I/F 开环：目标转速/实测/if_iq/Iq/Id/wt/编码器角/E_mag/n̂/|U|/升频斜率/状态 */
 #define VOFA_GRP_CUR            (2u)    /* 电流环整定：Id/Iq/Id_tgt/Iq_tgt/Ud/Uq/|U|/Kp/Ki/三相电流 */
 #define VOFA_GRP_SPD            (3u)    /* 速度环整定：目标/实测/spd_ref/Iq_tgt/Iq/积分/Kp/Ki/|U|/限幅/使能/低通 */
-#define VOFA_GRP_POS            (4u)    /* 位置环整定：目标/斜坡/实测角/误差/速度目标/实测转速/Iq/|U|/Kp/限速/模式 */
-#define VOFA_GRP_SL             (5u)    /* IF→SMO 无感速度环：观测角/角差/n̂/实测/E_mag/pll_err/锁定质量/重捕获/对齐量/斜坡目标 */
-#define VOFA_GRP_CALIB          (6u)    /* 校准模式：theta_off/enc_dir/有效/结果/机械角/命令角/角差/Id/Iq/Kp/模式 */
+#define VOFA_GRP_POS            (4u)    /* 位置环整定：目标/斜坡/实测角/误差/速度目标/实测转速/Iq/|U|/Kp/限速/模式/状态 */
+#define VOFA_GRP_SL             (5u)    /* IF→SMO 无感速度环：修正观测角/wt/角差或转速差/n̂/实测/E_mag/pll_err/鉴相统计/重捕获/对齐量/速度参考/满足率 */
+#define VOFA_GRP_CALIB          (6u)    /* 校准模式：theta_off/enc_dir/有效/结果/机械角/命令角/角差/Id/Iq/Kp/模式/状态 */
 #define VOFA_GRP_COG            (7u)    /* 齿槽标定：状态/坏bin/实时电流/峰值/补偿/bin/已采/表项/角误差/转速/Iq/垫底 */
-#define VOFA_GRP_SERVO          (11u)
+#define VOFA_GRP_SERVO          (11u)   /* 多圈位置：目标/规划/反馈/跟踪差/目标差/规划速度/加速度/速度参考/速度反馈/Iq参考/Iq/阶段 */
 #define POS_LIMIT_DEG           (5760.0f) /* 每次使能的多圈目标范围为正负 16 圈 */
-#define VOFA_GRP_ENCFIT         (10u)
-#define VOFA_GRP_COMPARE        (9u)    /* 齿槽对照与编码器阶次分析 */
+#define VOFA_GRP_ENCFIT         (10u)   /* 编码器诊断：速度目标/机械角/修正角/原速/滤波速度/修正速度/角误差/Iq/开关/模式/状态/码值 */
+#define VOFA_GRP_COMPARE        (9u)    /* 齿槽对照：速度目标/反馈/机械角/Iq目标/Iq/补偿/开关/表有效/原速/Iq参考/阻尼/码值 */
 #define VOFA_GRP_IDENTIFY       (8u)    /* 参数辨识：阶段/结果/Id/Iq/Ud/Uq/Rs/Ls(mH)/V1/V2/稳态基准/电感计数 */
 
 #define OL_ENC_EN               (1)     /* 上电默认读编码器；没接就置 0 */
@@ -257,7 +257,7 @@ struct Moto_Param
     /**** 校准数据（存 Flash，上电 Calib_Load 读回）****/
     __IO float   theta_off;         /* 电角度零点 rad */
     __IO float   enc_dir;           /* 编码器方向 +1 / −1 */
-    __IO uint8_t calib_ok;          /* 1 = Flash 里有有效校准 */
+    __IO uint8_t calib_ok;          /* 当前校准有效标志，不等同于已写 Flash */
     __IO uint8_t vofa_grp;          /* VOFA 显示组 */
 
     __IO float   cur_kp;            /* 电流环 P V/A */

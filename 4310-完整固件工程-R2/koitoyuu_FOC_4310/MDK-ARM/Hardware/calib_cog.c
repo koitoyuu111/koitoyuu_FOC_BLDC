@@ -1,22 +1,36 @@
-/* ============================================================================
- *  齿槽力矩前馈标定与查表补偿（1024 点机械角 + 有感闭环正反扫描 + 保形三次插值）
+/*============================================================================
+ * 文件    calib_cog.c    齿槽标定与补偿
  *
- *  原理：
- *    ① 标定在【有感闭环位置斜坡跟踪】下以恒定低速（COG_SCAN_RPM = 4 rpm）
- *       正转 2 圈 + 反转 2 圈，按 21 位编码器原始角归入 1024 个机械角 bin，
- *       采集外环输出转矩电流 Iq_tgt。
- *    ② 物理分离：
- *         正转：Iq_fwd(θ) = +I_fric + I_cog(θ)
- *         反转：Iq_rev(θ) = -I_fric + I_cog(θ)
- *       正反【相加平均】0.5*(Iq_fwd + Iq_rev) → 抵消库仑摩擦，精确保留齿槽力矩，
- *       同时使正反闭环相位滞后对称抵消（零相位偏移）。
- *    ③ 4310 为 24N28P，理想齿槽基频 = LCM(24, 28) = 168 次/机械圈：
- *       表长 1024 点（~6.1 点/齿槽周期），采用轻度 [0.10, 0.80, 0.10] 圆周滤波
- *       （168 次基波保留 >90%），运行时按 bin 中心对齐做 21 位线性插值，
- *       保留相位超前，手动开关的过渡由电流环执行。
- *
- *  状态机 Cog_AutoPoll() 由主循环按 1 ms 节拍推进，绝不阻塞 20 kHz ISR。
- * ==========================================================================*/
+ * 函数索引
+ *   Cog_BitSet()                       置位指定格的覆盖标记
+ *   Cog_BitClear()                     清除覆盖标记
+ *   Cog_BitGet()                       查询指定格是否有样本
+ *   Cog_State()                        读取标定阶段
+ *   Cog_AutoBusy()                     判断标定是否正在执行
+ *   Cog_Idx()                          读取当前查表索引
+ *   Cog_Bin()                          读取标定进度对应的格号
+ *   Cog_Raw()                          读取量化表项
+ *   Cog_Bad()                          读取缺格数或超时标志
+ *   Cog_Amp()                          读取补偿峰值（A）
+ *   Cog_BinsCovered()                  查询当前方向的覆盖格数
+ *   Cog_AddSample()                    累加一格的电流和样本数
+ *   Cog_TakeSaveFlag()                 取走一次保存请求
+ *   Cog_Slope()                        计算保形插值的局部斜率
+ *   Cog_Comp()                         按机械角插值得到补偿电流（A）
+ *   Cog_ClearPassBuf()                 清理单趟采样缓存
+ *   Cog_Clear()                        清理全程统计状态
+ *   Cog_SaveForwardPass()              压缩保存正向均值和覆盖位图
+ *   Cog_BinToAngTgt()                  把格号换算为逐点保持目标
+ *   Cog_CleanupAndStop()               停机并恢复标定前的配置
+ *   Cog_StartAuto()                    选择扫描或逐点路径并启动
+ *   Cog_Abort()                        撤销标定并清理现场
+ *   Cog_AutoPoll()                     按毫秒节拍采集、换向、计算和发布结果
+ ============================================================================*/
+
+/* calib_cog.c  按机械角标定齿槽电流，支持连续扫描和逐点保持。
+ * Cog_AutoPoll 处在主循环，合并正反向样本，沿圆周线性补缺，去均值、平滑并量化。
+ * Cog_Comp 处在控制路径，以格中心为基准做周期保形三次插值，返回前馈电流（A）。
+ * 计算完成只发布保存请求，主循环消费请求后调用 Calib_Save。 */
 
 #include "Calib.h"
 #include "Moto.h"
@@ -37,7 +51,7 @@
 /* ---- 齿槽表（RAM 镜像，同时写入 Flash 第 63 页 0x040 偏移）---- */
 Cog_Data g_cog;                             /* 非 static：calib_flash.c 要读写 */
 
-/* ---- 标定工作缓存（正反复用 g_acc/g_cnt，零截断误差，总计 8.1 KB RAM）---- */
+/* ---- 正反向复用 g_acc 和 g_cnt。换向前将正向均值量化存放。---- */
 static float    g_acc[COG_N];               /* 4096 B：浮点累加器（A），复用正/反转与算表 */
 static uint16_t g_cnt[COG_N];               /* 2048 B：每 bin 样本数 */
 static volatile uint16_t g_covered;         /* 主循环发布，ADC ISR 只读 */
@@ -72,16 +86,19 @@ static float    g_cog_bk_ang_rpm_th  = ANG_RPM_TH_DEF;
 
 
 /* ---- 位图小工具 ---- */
+/* 函数名  Cog_BitSet()    功能  置位指定格的覆盖标记 */
 static inline void Cog_BitSet(uint8_t *bm, uint16_t i)
 {
     bm[i >> 3] |= (uint8_t)(1u << (i & 7u));
 }
 
+/* 函数名  Cog_BitClear()    功能  清除覆盖标记 */
 static inline void Cog_BitClear(uint8_t *bm, uint16_t i)
 {
     bm[i >> 3] &= (uint8_t)~(1u << (i & 7u));
 }
 
+/* 函数名  Cog_BitGet()    功能  查询指定格是否有样本 */
 static inline uint8_t Cog_BitGet(const uint8_t *bm, uint16_t i)
 {
     return (uint8_t)((bm[i >> 3] >> (i & 7u)) & 1u);
@@ -89,21 +106,30 @@ static inline uint8_t Cog_BitGet(const uint8_t *bm, uint16_t i)
 
 
 /* ---- 上报接口 ---- */
+/* 函数名  Cog_State()    功能  读取标定阶段 */
 uint8_t  Cog_State(void)    { return g_cog_st; }
+/* 函数名  Cog_AutoBusy()    功能  判断标定是否正在执行 */
 uint8_t  Cog_AutoBusy(void) { return ((g_cog_st >= COG_ST_PREP) && (g_cog_st <= COG_ST_CALC)) ? 1u : 0u; }
+/* 函数名  Cog_Idx()    功能  读取当前查表索引 */
 uint16_t Cog_Idx(void)      { return g_cog_idx; }
+/* 函数名  Cog_Bin()    功能  读取标定进度对应的格号 */
 uint16_t Cog_Bin(void)      { return g_cog_bin; }
+/* 函数名  Cog_Raw()    功能  读取量化表项 */
 int16_t  Cog_Raw(void)      { return g_cog_raw; }
+/* 函数名  Cog_Bad()    功能  读取缺格数或超时标志 */
 uint8_t  Cog_Bad(void)      { return g_cog_bad; }
+/* 函数名  Cog_Amp()    功能  读取补偿峰值（A） */
 float    Cog_Amp(void)      { return g_cog.amp_a; }
 
 /* 组 7 从 ADC 中断读取，不在中断里扫描整表。 */
+/* 函数名  Cog_BinsCovered()    功能  查询当前方向的覆盖格数 */
 uint16_t Cog_BinsCovered(void)
 {
     return g_covered;
 }
 
 /* 两条采样路径共用同一计数规则，每方向只在首次命中时增加覆盖数。 */
+/* 函数名  Cog_AddSample()    功能  累加一格的电流和样本数 */
 static void Cog_AddSample(uint16_t idx, float iq)
 {
     if (g_cnt[idx] < 60000u)
@@ -115,6 +141,7 @@ static void Cog_AddSample(uint16_t idx, float iq)
 
 
 /* 主循环消费"待写 Flash"标志 */
+/* 函数名  Cog_TakeSaveFlag()    功能  取走一次保存请求 */
 uint8_t Cog_TakeSaveFlag(void)
 {
     if (g_cog_need_save == 0u) { return 0u; }
@@ -128,11 +155,13 @@ uint8_t Cog_TakeSaveFlag(void)
  *  在 20 kHz 电流环 ISR 中调用，无整表循环。
  * ==========================================================================*/
 /* 单调三次插值使用较小的割线斜率，避免放大齿槽表中的量化峰值。 */
+/* 函数名  Cog_Slope()    功能  计算保形插值的局部斜率 */
 static float Cog_Slope(float a,float b)
 {
     if (a*b<=0.0f) return 0.0f;
     return fabsf(a)<fabsf(b)?a:b;
 }
+/* 函数名  Cog_Comp()    功能  按机械角插值得到补偿电流（A） */
 float Cog_Comp(void)
 {
     int32_t  code;
@@ -182,6 +211,7 @@ float Cog_Comp(void)
 
 
 /* ---- 内部：清当前方向累加器 ---- */
+/* 函数名  Cog_ClearPassBuf()    功能  清理单趟采样缓存 */
 static void Cog_ClearPassBuf(void)
 {
     uint16_t i;
@@ -196,6 +226,7 @@ static void Cog_ClearPassBuf(void)
 
 
 /* ---- 内部：清全部标定状态 ---- */
+/* 函数名  Cog_Clear()    功能  清理全程统计状态 */
 static void Cog_Clear(void)
 {
     uint16_t i;
@@ -227,6 +258,7 @@ static void Cog_Clear(void)
 
 
 /* ---- 内部：将正转段浮点均值压缩存入 g_mean_f[]（0.1 mA/LSB）---- */
+/* 函数名  Cog_SaveForwardPass()    功能  压缩保存正向均值和覆盖位图 */
 static void Cog_SaveForwardPass(void)
 {
     uint16_t i;
@@ -252,6 +284,7 @@ static void Cog_SaveForwardPass(void)
 
 
 /* ---- 内部：逐点模式将 raw bin 中心角折算到 enc_dir 对齐的机械角 ---- */
+/* 函数名  Cog_BinToAngTgt()    功能  把格号换算为逐点保持目标 */
 static float Cog_BinToAngTgt(uint16_t bin)
 {
     float raw_rad = ((float)bin + 0.5f) * (_2PI / (float)COG_N);
@@ -265,6 +298,7 @@ static float Cog_BinToAngTgt(uint16_t bin)
 
 
 /* ---- 内部：统一清理现场并停机（供 CALC 存盘前及终态共用）---- */
+/* 函数名  Cog_CleanupAndStop()    功能  停机并恢复标定前的配置 */
 static void Cog_CleanupAndStop(void)
 {
     if (g_cog_cleaned != 0u)
@@ -296,7 +330,8 @@ static void Cog_CleanupAndStop(void)
 
 
 /***********************************************************
-* @brief  启动自动标定（命令 0x38）
+* 函数名  Cog_StartAuto()
+ * @brief  启动自动标定（命令 0x38）
 ***********************************************************/
 void Cog_StartAuto(uint8_t spin)
 {
@@ -326,7 +361,8 @@ void Cog_StartAuto(uint8_t spin)
 
 
 /***********************************************************
-* @brief  中止标定
+* 函数名  Cog_Abort()
+ * @brief  中止标定
 ***********************************************************/
 void Cog_Abort(void)
 {
@@ -343,6 +379,7 @@ void Cog_Abort(void)
 /* ============================================================================
  *  标定状态机（由主循环按 1 kHz / 1 ms 推进）
  * ==========================================================================*/
+/* 函数名  Cog_AutoPoll()    功能  按毫秒节拍采集、换向、计算和发布结果 */
 void Cog_AutoPoll(void)
 {
     int32_t  d;
@@ -754,7 +791,7 @@ void Cog_AutoPoll(void)
         M0_Param.cog_friction_ua = (int32_t)(friction * (1e6f/(float)(COG_N-nbad)));
         M0_Param.cog_friction_valid = 1;
 
-        /* 先停机再置存盘标志，Flash 层负责等待停机确认。 */
+        /* 停机后发布保存请求，Calib_FlashWrite 会检查输出是否停止。 */
         Cog_CleanupAndStop();
         M0_Param.cog_en = 0u;   /* 标定成功也由用户显式开启 */
         g_cog_need_save = 1u;

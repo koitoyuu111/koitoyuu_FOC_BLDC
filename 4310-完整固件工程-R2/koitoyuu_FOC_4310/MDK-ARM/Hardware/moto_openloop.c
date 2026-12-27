@@ -1,9 +1,16 @@
-/* 开环运行（V/F 开环 + I/F 强拖）
-
-  组成：Moto_Open_Loop（V/F 状态机入口）、OpenLoop_Stage/VF/Angle（ALIGN→RAMP→RUN）、
-        Moto_IF_Loop（I/F：开环角度 + q 轴电流闭环）。
-  依赖：I/F 被无感环复用（切入前先 I/F 强拖）。
- */
+/*============================================================================
+ * 文件    moto_openloop.c    V/F 开环与 I/F 强拖
+ * 入口    Moto_Open_Loop()
+ * V/F 直接生成电压，I/F 使用开环换相角并复用电流环。
+ *
+ * 函数索引
+ *   Moto_OpenLoop_Reset()            复位开环阶段、角度、速度和计时
+ *   Moto_OpenLoop_Stage()            在对齐、升频与运行阶段间推进
+ *   Moto_OpenLoop_VF()               根据电频率幅值计算开环输出电压
+ *   Moto_OpenLoop_Angle()            积分开环电角速度并处理整圈回绕
+ *   Moto_Open_Loop()                 执行一拍 V/F 开环控制
+ *   Moto_IF_Loop()                   按 I/F 目标方向选择转矩电流并调用内环
+ ============================================================================*/
 
 #include "Moto_Task.h"
 #include "Calib.h"
@@ -11,19 +18,11 @@
 #include "vofa.h"
 #include <math.h>
 
-
-
-
-
-
-
-
-
-
-
 /***********************************************************
-* @brief  开环状态复位
-***********************************************************/
+ * 函数名  Moto_OpenLoop_Reset()
+ * @brief  复位开环阶段、角度、速度和计时
+ * 输出    回到 OL_ALIGN 并清除两轴电压。
+ ***********************************************************/
 void Moto_OpenLoop_Reset(void)
 {
     M0_Param.ol_stage = OL_ALIGN;
@@ -37,8 +36,12 @@ void Moto_OpenLoop_Reset(void)
     M0_Param.n_cmd_rpm = 0.0f;
 }
 
-
-/* @brief 开环状态机：ALIGN → RAMP → RUN（每 50 µs 推一次） */
+/***********************************************************
+ * 函数名  Moto_OpenLoop_Stage()
+ * @brief  在对齐、升频与运行阶段间推进
+ * @param  w_target 为目标电角速度（rad/s），dw_step 为每拍允许变化量。
+ * 输出    更新 ol_stage 和 ol_w。对齐期间产生固定 d 轴电压。
+ ***********************************************************/
 void Moto_OpenLoop_Stage(const float w_target, const float dw_step)
 {
     uint8_t reached = 0u;               /* 本拍是否已爬到目标速度 */
@@ -58,11 +61,7 @@ void Moto_OpenLoop_Stage(const float w_target, const float dw_step)
                 M0_Param.ol_t     = 0.0f;
                 M0_Param.ol_stage = OL_RAMP;        /* 对齐够久了，转升频 */
             }
-            /* ⚠ 刻意【不】在这里标定电角度零点！
-             * ALIGN 是纯 d 轴电流，对齐力矩（2.07 mN·m/rad）压不住齿槽，
-             * 转子会卡在最近的齿槽位 → 零点不确定度 ±15° 电角度。
-             * 真正的零点靠 Calib_ThetaAccum() 在【转起来之后】累计。
-             * 原因详见 Calib.h 顶部那段。 */
+            /* 静态对齐仅用于起步，零点由匀速期间的 Calib_ThetaAccum 累计。 */
             break;
 
         case OL_RAMP:
@@ -102,8 +101,11 @@ void Moto_OpenLoop_Stage(const float w_target, const float dw_step)
     }
 }
 
-
-/* @brief V/F 算电压 —— RAMP / RUN 共用同一条曲线 */
+/***********************************************************
+ * 函数名  Moto_OpenLoop_VF()
+ * @brief  根据电频率幅值计算开环输出电压
+ * 输出    输出受配置母线电压对应的调制上限约束。
+ ***********************************************************/
 void Moto_OpenLoop_VF(void)
 {
     const float f_e     = M0_Param.ol_w / _2PI;         /* 带符号电频率 Hz：负 = 反转 */
@@ -114,32 +116,30 @@ void Moto_OpenLoop_VF(void)
 
     M0_Param.Ud = 0.0f;
 
-    /* 幅值：Uq = V_boost + Kvf·|f_e|
-     * ⚠ 这里必须用绝对值！直接用带符号的 f_e 会让 boost 项在反转时算反 ——
-     * 比如 f_e = −106 Hz，若写成 boost + kvf·f_e = 1.605 − 6.89 = −5.29 V，
-     * 幅值就短了一大截（正确应是 −(1.605 + 6.89) = −8.5 V）。 */
+    /* 先用绝对电频率求幅值，再统一施加方向，避免反转时抵消起动电压。 */
     u = M0_Param.ol_boost_v + M0_Param.ol_kvf * f_abs;
 
-    /* 过调制保护：相电压峰值不能超过 Vdc/√3（1/√3 ≈ 0.57735）。
-     * 用实时母线电压 DC 算，母线掉压时也能跟着收。 */
+    /* 按配置电压 DC 限制幅值至 DC/√3，此处不读取实时母线采样。 */
     if (u > u_limit)
     {
         u = u_limit;
     }
 
-    /* 方向：反转时整个 q 轴电压取负 —— 电压矢量往反方向"领"，
-     * 磁场才会反着转。f_e = 0 时取正（给一点保持力矩，避免零速附近发飘）。 */
+    /* 按电频率符号决定 Uq 方向，零频时取正。 */
     M0_Param.Uq = sgn * u;
 }
 
-
-/* @brief 推进开环电角度（自己积分出来的，不读编码器 —— 这就是"开环"的含义） */
+/***********************************************************
+ * 函数名  Moto_OpenLoop_Angle()
+ * @brief  积分开环电角速度并处理整圈回绕
+ * @param  Ts 为本拍周期，单位 s。
+ * 输出    更新 ol_theta、wt 和 w。电角度单位为 rad。
+ ***********************************************************/
 void Moto_OpenLoop_Angle(const float Ts)
 {
     M0_Param.ol_theta += M0_Param.ol_w * Ts * OL_Dir;   /* OL_Dir = +1 正转 / -1 反转 */
 
-    /* 卷绕到 [-2π, 2π]，免得长时间累加丢精度 */
-    /* 卷绕改成只卷到 [0, 2π)，和 SMO 的 θ̂ 同口径。 */
+    /* 将开环电角度归一到 [0, 2π)，与观测器角度范围一致。 */
     if (M0_Param.ol_theta >= _2PI) { M0_Param.ol_theta -= _2PI; }
     if (M0_Param.ol_theta <   0.0f) { M0_Param.ol_theta += _2PI; }
 
@@ -147,7 +147,11 @@ void Moto_OpenLoop_Angle(const float Ts)
     M0_Param.wt = M0_Param.ol_theta;
 }
 
-/* @brief 开环运行任务（20 kHz 中断里调用） */
+/***********************************************************
+ * 函数名  Moto_Open_Loop()
+ * @brief  执行一拍 V/F 开环控制
+ * 输出    更新电压、换相角、采样与调制。自动标定期间检查反馈并累积角差。
+ ***********************************************************/
 void Moto_Open_Loop(void)
 {
     const float Ts       = M0_Param.Ts;                             /* 50 us */
@@ -194,33 +198,37 @@ void Moto_Open_Loop(void)
         Calib_ThetaAccum();
     }
 
-    /**** ⑦ 给上位机波形：已由 Moto_Handler() 末尾统一调用，此处不再重复调用 ****/
 }
 
 
-/* @brief I/F 强拖（，10-20 加回 ALIGN 段） */
-#define IF_ACC_RPM_S     (20.0f)  /* 频率斜坡 20 rpm/s（10-20：50→20，2s 到不了 100 */
+#define IF_ACC_RPM_S     (20.0f)  /* 保留常量，实际 I/F 加速度由运行参数 if_acc_rpm_s 决定。 */
+
+/***********************************************************
+ * 函数名  Moto_IF_Loop()
+ * @brief  按 I/F 目标方向选择转矩电流并调用内环
+ * 输出    启动对齐和角度推进由电流环完成。
+ * @note   若自动切换已经接管，本拍直接返回。
+ ***********************************************************/
 void Moto_IF_Loop(void)
 {
     /* IF_Mode 也要做自动切换判断。 */
     if (Moto_SL_AutoSwitch() != 0u)
     {
-        /* 关键修复：切完必须立刻 return。 */
+        /* 切换成功后立即返回，本拍不再写入开环参考。 */
         return;
     }
 
-    /* 修：I/F 只负责"给目标 + 给电流"，斜坡和角度积分【只】在 */
-    /*加保护 —— 只有当前真的是开环角时才写。
-     * 原版是无条件写，会在 AutoSwitch 刚切到 SMO 后把它改回 OL。 */
+    /* I/F 只更新目标，角度积分由电流环执行。 */
+    /* 仅在开环角度源下更新，避免覆盖刚切入的 SMO。 */
     if (M0_Param.cur_ang_src != CUR_ANG_SMO)
     {
         M0_Param.cur_ang_src = CUR_ANG_OL;
     }
 
-    /* 恢复 ALIGN 段 —— 这是"转子跟不上"的首要原因。 */
+    /* 先完成静态对齐，再给定旋转电流。 */
     if (M0_Param.ol_stage == OL_ALIGN)
     {
-        /* 对齐中：什么都不给，让 ALIGN 分支干 */
+        /* 对齐电流由内环处理。 */
     }
     else
     {
@@ -228,9 +236,7 @@ void Moto_IF_Loop(void)
         M0_Param.Id_tgt = 0.0f;
         M0_Param.Iq_tgt = (M0_Param.if_target_rpm < 0.0f) ? (-M0_Param.if_iq)
                                                           : ( M0_Param.if_iq);
-        /*ch11 显示【真目标】。Moto_Enc_Update 已经不再
-         * 用 ol_w 的实时换算覆盖它了（IF/SL 被排除），这里必须补上，
-         * 否则 I/F 阶段 ch11 恒 0。 */
+        /* 将 I/F 目标写入指令转速镜像，单位 rpm。 */
         M0_Param.n_cmd_rpm = M0_Param.if_target_rpm;
     }
 

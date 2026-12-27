@@ -1,3 +1,13 @@
+/*============================================================================
+ * 文件    vofa_cmd.c    控制命令业务处理
+ *
+ * 函数索引
+ *   Vofa_AbortBgTasks()                中止后台试验或标定
+ *   Vofa_Stop()                        停止控制并处理后台任务
+ *   Vofa_Status()                      组装状态查询结果
+ *   Vofa_CmdDispatch()                 按命令号检查条件并执行动作
+ ============================================================================*/
+
 #include "vofa.h"
 #include "moto_damping.h"
 #include "moto_trace.h"
@@ -17,6 +27,7 @@
  *  在 main 主循环里由 VOFA_Poll() 调用，不在中断里做业务。
  * ==========================================================================*/
 /* 中止所有后台自动流程（切模式 / 停止 / 急停前调用，防止后台状态机稍后抢回控制权自启动） */
+/* 函数名  Vofa_AbortBgTasks()    功能  中止后台试验或标定 */
 static void Vofa_AbortBgTasks(void)
 {
     Moto_Set_State(moto_Stop);
@@ -31,6 +42,7 @@ static uint8_t s_estop;
 #include "speed_fit.inc"
 #include "servo_cmd.inc"
 
+/* 函数名  Vofa_Stop()    功能  停止控制并处理后台任务 */
 static void Vofa_Stop(uint8_t reason)
 {
     g_stop_reason = reason;
@@ -54,6 +66,7 @@ static void Vofa_Stop(uint8_t reason)
 }
 
 /* 仅在收到带序号的查询时插入一行，不改变 12 通道波形。 */
+/* 函数名  Vofa_Status()    功能  组装状态查询结果 */
 static void Vofa_Status(float v, uint8_t detail)
 {
 #if COMM_EN_USB
@@ -102,6 +115,7 @@ static void Vofa_Status(float v, uint8_t detail)
 #endif
 }
 
+/* 函数名  Vofa_CmdDispatch()    功能  按命令号检查条件并执行动作 */
 void Vofa_CmdDispatch(uint8_t cmd_id, float v)
 {
     if (cmd_id == CMD_TRACE_READ)
@@ -318,11 +332,7 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
              * 用户只能去记 0x64。语义和 0x64 完全一样。 */
             if ((M0_Param.Mode == IF_Mode) || (M0_Param.Mode == SL_Speed_Mode))
             {
-                /*关键修复：原来这里【只写 if_target_rpm】，
-                 * 而 SMO 闭环的速度环跟的是 spd_target_rpm —— 那个只在 0x67
-                 * 里设过一次，所以进闭环以后 0x15 改了根本没反应，
-                 * 表现为"Iq 一直是 0.02 A、转速上不去"（目标没变）。
-                 * 0x64 在 11-02 已经修过同样的问题，0x15 漏了。 */
+                /* 若已进入无感闭环，同步更新速度 PI 的目标，单改 I/F 目标不会改变当前给定。 */
                 M0_Param.if_target_rpm = _myClamp(v, -1500.0f, 1500.0f);
 
                 if (M0_Param.cur_ang_src == CUR_ANG_SMO)
@@ -408,10 +418,7 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             break;
 
         case CMD_CUR_RESET:                         /* 0x43 只清电流环积分 */
-            /* 只清积分，**不动 Iq 目标** ——
-             * 这样调参时电流不会掉到 0，能直接看新参数下的跟随波形。
-             * （清目标和清积分是两件事：清目标是 Moto_Current_Reset，
-             * 那个只用在"进模式 / 停机"。）*/
+            /* 更新参数后清积分，保留当前 Iq 目标。 */
             Moto_Current_ClearInteg();
             break;
 
@@ -491,7 +498,7 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
                 Trace_Arm(1u);
             break;
 
-        case CMD_COG_CAL:                           /* 0x38 一键测齿槽表（约 65 s：有感闭环 4 rpm 正反转各 2 圈，1024 点自动存 Flash） */
+        case CMD_COG_CAL:                           /* 0x38 启动齿槽标定。成功时发布保存请求，由主循环处理。 */
             if (v >= 0.5f)
             {
                 if ((M0_Param.calib_ok == 0u) || (!Enc_IsHealthy()))
@@ -508,8 +515,7 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
                 }
                 else
                 {
-                    /* 有感闭环位置斜坡连续扫描（spin=1）：4 rpm 正反转各 2 圈，
-                     * 正反相加平均消摩擦留齿槽，1024 点线性插值查表。 */
+                    /* 选择有感连续扫描路径。正反转分别采集，运行时按机械角做保形三次插值。 */
                     VOFA_CogState = 1u;
                     Cog_StartAuto(1u);
                 }
@@ -533,17 +539,12 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             break;
 
         case CMD_POS_TGT:                           /* 0x57 位置环目标角 rad */
-            /*重写：目标进 pos_tgt，斜坡由位置环自己做。
-             * · 单圈：目标卷到 [0,2π)，误差超 ±π 走最短路径。
-             * （inf−2π=inf 永远退不出，中断里死循环=全机冻结、数据断流）。
-             * 上位机目标值异常（累加溢出/公式出错/传错）直接丢弃本帧。
-             * 若当前不在位置模式，发 0x57 自动切入（兼容老操作习惯）。 */
-            /* 修正两个"发了没反应"的坑 */
-            if (!(v > -10000.0f && v < 10000.0f))   /* NaN / ±inf / 离谱值 拒收 */
+            /* 0x57 提交单圈目标。必要时切入位置模式，位置任务从命令邮箱取走目标后再规划。 */
+            if (!(v > -10000.0f && v < 10000.0f))   /* 拒绝非有限量和超出兼容输入范围的值。 */
             {
                 break;
             }
-            /* > 2π+0.01 的值 → 用户给的是度数（无灰区：所有超 2π 的都按度换算） */
+            /* 兼容输入，绝对值大于 2π + 0.01 时按度换算，否则按弧度处理。 */
             if (fabsf(v) > (_2PI + 0.01f))
             {
                 v = v * (_PI / 180.0f);
@@ -600,9 +601,7 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             break;
 
         case CMD_SET_DC:                            /* 0x5E 设置母线电压 V */
-            /* DC 用于 duty = 0.5 + U/DC 的换算——DC 与实际母线不符时，
-             * 输出电压全链路等比偏差（0x5D 辨识 Rs 偏大 1.52 倍的根源）。
-             * 万用表量电源输入端子的实际电压后用本命令设置。 */
+            /* DC 用于占空比换算。此命令更新控制模型中的母线电压，独立于 ADC 的实时测量值。 */
             if (v > 5.0f && v < 60.0f)
             {
                 M0_Param.DC = v;
@@ -610,7 +609,6 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             break;
 
         case CMD_ENC_DIR:                           /* 0x5F 方向校准：+1 / −1 / 0=翻转 */
-            /* 新增（换驱动板 / 换电机线序后必备） */
             if (M0_Param.State != moto_Stop || Calib_AutoBusy() || Cog_AutoBusy())
             {
                 /* 不停机就拒绝，别让用户在跑的时候手抖按到 */
@@ -638,7 +636,6 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             break;
 
         case CMD_STSPIN_STAT:                       /* 0x60 读驱动故障状态 */
-            /* 新增。 */
             {
                 uint8_t st = 0u;
                 if (Stspin_ReadReg(STSPIN_REG_STATUS, &st) != HAL_OK)
@@ -678,7 +675,7 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             }
             break;
 
-        case CMD_IDENTIFY:                          /* 0x5D 参数自整定触发（Rs/Ls）*/
+        case CMD_IDENTIFY:                          /* 0x5D 启动电阻、电感辨识和编码器对齐*/
             Moto_Identify_Start();
             break;
 
@@ -746,7 +743,6 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             break;
 
         case CMD_IF_IQ:                             /* 0x68 I/F 强拖 q 轴电流 A */
-            /* 新增：I/F 的 Iq 原来是写死 0.45 A，改不了。 */
             if ((v >= 0.10f) && (v <= 1.20f))
             {
                 M0_Param.if_iq = v;
@@ -754,7 +750,6 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             break;
 
         case CMD_IF_ACC:                            /* 0x69 I/F 升频斜率 rpm/s */
-            /* 新增：原来写死 20 rpm/s。 */
             if ((v >= 1.0f) && (v <= 100.0f))
             {
                 M0_Param.if_acc_rpm_s = v;
@@ -762,7 +757,6 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             break;
 
         case CMD_PLL_KP:                            /* 0x6A PLL 比例增益 Kp */
-            /* 新增：PLL 在线调参（原来只能改宏重编译）。 */
             if ((v >= 1.0f) && (v <= 500.0f))
             {
                 g_smo_pll_kp = v;
@@ -770,8 +764,7 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             break;
 
         case CMD_PLL_KI:                            /* 0x6B PLL 积分增益 Ki */
-            /* 范围 100~30000。提一档就看的 ch9(pll_err)：
-             * 噪声 < 0.1 V 还能加，> 0.3 V 就退回来。 */
+            /* Ki 接受范围 100～30000。组 5 的 CH6 为 pll_err，CH9 为切换相位对齐量。 */
             if ((v >= 100.0f) && (v <= 30000.0f))
             {
                 g_smo_pll_ki = v;
@@ -779,20 +772,19 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             break;
 
         case CMD_SL_AUTO:                           /* 0x6C 无感自动切换开关 */
-            /* 新增：高速自动切 SMO、低速自动退回 I/F。 */
+            /* 允许按速度和反电势窗口判据自动切换角度源。 */
             M0_Param.sl_auto_en = (v > 0.5f) ? 1u : 0u;
             break;
 
         case CMD_VOFA_LINK:                         /* 0x6D 上行通道选择 */
-            /* 0 = 只用 USART1（默认，行为和以前完全一样） */
+            /* 0 选择 UART，1 选择 USB，2 选择双链路。端口可用性由 comm_port.h 决定，默认 USB。 */
             VOFA_SetLink((v > 1.5f) ? VOFA_LINK_BOTH
                        : (v > 0.5f) ? VOFA_LINK_USB
                                     : VOFA_LINK_UART);
             break;
 
         case CMD_SMO_ZERO:                          /* 0x5C SMO 零偏校准触发 */
-            /* 编码器闭环恒速（任意转速）下发：2s 内累计 (θ̂−wt) 均值 → smo_zero_off，
-             * 之后的 ch0/ch2 自动减掉这个固定差（来源=编码器零点残差）。 */
+            /* 开始累计观测电角与反馈角的差值。有效采样数达到 SMO_BIAS_TICKS 后更新 smo_zero_off。 */
             M0_Param.smo_cal_on  = 1u;
             M0_Param.smo_cal_cnt = 0u;
             M0_Param.smo_cal_sum = 0.0f;
@@ -819,7 +811,7 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             }
             break;
 
-        case CMD_CALIB_ERASE:                       /* 0x51 擦除校准 */
+        case CMD_CALIB_ERASE:                       /* 0x51 擦除整张校准页，包括其中的齿槽表。 */
             Vofa_Stop(3u);
             if (Calib_Erase() != 0u)
             {
@@ -833,8 +825,7 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             break;
 
         case CMD_CALIB_AUTO:                        /* 0x54 一键全自动标定 */
-            /* 状态机在主循环里推进（Calib_AutoPoll），这里只负责启动。
-             * 之后 VOFA 校准组 ch7 会显示 11、12、... 一直到 1（成功）。 */
+            /* Calib_AutoPoll 在主循环推进。组 6 的 CH3 上报进度 11～18，成功 1，失败 20～24。 */
             Calib_AutoStart();
             break;
 

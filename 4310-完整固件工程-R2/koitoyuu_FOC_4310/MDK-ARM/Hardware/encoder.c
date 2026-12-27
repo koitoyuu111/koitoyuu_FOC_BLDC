@@ -1,10 +1,33 @@
+/*============================================================================
+ * 文件    encoder.c    MT6835 采样和速度反馈
+ *
+ * 函数索引
+ *   Enc_ClearSpiRx()                   清理 SPI 接收状态
+ *   Enc_StopDmaAndReleaseCs()          停止本次传输并释放片选
+ *   Enc_StartDma()                     启动下一帧 SPI DMA
+ *   Enc_Init()                         配置接口并预读角度
+ *   Enc_ReadRaw()                      同步读取一帧单圈计数
+ *   Enc_IsHealthy()                    检查反馈链路是否可用
+ *   Enc_DropFeedback()                 撤销反馈并清空估速历史
+ *   Enc_SetEnabled()                   停机时切换编码器采样
+ *   Fit_ResetHistory()                 清除拟合误差历史
+ *   Fit_Update()                       更新角度误差和速度修正量
+ *   Enc_Update()                       处理前一帧并安排下一帧采样
+ *   Enc_Theta()                        按方向、极对数和零点求电角度
+ *   Enc_MechRad()                      换算单圈机械角（rad）
+ *   Enc_MechRadDir()                   求带方向的机械角（rad）
+ *   Enc_MechFiltered()                 跨零连续地平滑机械角
+ *   Enc_MechFiltered_Reset()           清除机械角滤波初值
+ *   Enc_Reset()                        复位测速历史和相关滤波状态
+ *   Enc_SetLpfFc()                     限制截止频率并更新低通系数
+ *   Enc_GetLpfFc()                     查询测速低通截止频率（Hz）
+ ============================================================================*/
+
 #include "encoder.h"
 
 #include <math.h>
 
-/* ============================================================================
- *  移植点（换编码器 / 换 SPI 只改这一段）
- * ==========================================================================*/
+/* 板级接口定义。更换 SPI 或编码器时还须核对 DMA 标志、时钟、帧布局与编码器分辨率。 */
 #define ENC_SPI                 SPI1
 #define ENC_SPI_AF              GPIO_AF5_SPI1
 #define ENC_GPIO_PORT           GPIOB
@@ -18,10 +41,7 @@
 /* 170 MHz / 16 = 10.625 MHz（MT6835 上限 16 MHz，6 字节 DMA 仅需 ≈4.5 µs） */
 #define ENC_SPI_PRESCALER       SPI_BAUDRATEPRESCALER_16
 
-/* SPI1 DMA 通道分配（避开 USART1 使用的 DMA1 Ch1/Ch2）
- * 注：6 字节 @10.625 MHz 仅耗时 ≈4.5 µs，远小于 50 µs 控制周期。
- *     不使用 DMA 中断，由 20 kHz Enc_Update() 开头直接查硬件 TCIF3 收割、
- *     末尾重新触发下一拍，彻底消除与 USB_LP_IRQn 同级中断阻塞与竞态死锁。 */
+/* SPI1 使用 DMA1 通道 3 和 4。Enc_Update 轮询上一帧的完成标志，末尾启动下一帧。 */
 #define ENC_DMA_RX_CH           DMA1_Channel3
 #define ENC_DMA_TX_CH           DMA1_Channel4
 #define ENC_DMAMUX_RX           DMAMUX1_Channel2
@@ -31,14 +51,12 @@
 #define ENC_CSN_HOLD_NOP        (6u)    /* CS 保持延时 ≈ 180 ns（要求 ≥100 ns） */
 #define ENC_TIMEOUT             (2000u) /* 同步模式等 RXNE 的轮询上限 */
 
-/* 单拍最大合理角增量：2000 rpm @20kHz = 3495 码（原 11648 = 6666 rpm 太宽） */
+/* 单拍增量阈值为 3500 码，按 21 位和 20 kHz 折算约 2003 rpm。 */
 #define ENC_GLITCH_CNT          (3500)
 
-/* 转速野值剔除：单拍最大允许转速变化（4 rpm/50µs = 80,000 rpm/s，
- * 4310 满电流物理加速度 < 15,000 rpm/s，留 >5 倍裕量；
- * 任何真实加减速零衰减，单拍 SPI 误码造成的 ±100~300 rpm 尖峰直接削平） */
+/* 低通前先限制相邻速度估计的变化量，单位 rpm/拍。快速真实变化也会受限。 */
 #define ENC_RPM_SLEW_MAX        (4.0f)
-#define ENC_RPM_OUTLIER_RUN_MAX (20u)   /* 连续超限 1 ms 则认为真实突变，放开跟随 */
+#define ENC_RPM_OUTLIER_RUN_MAX (20u)   /* 连续超限达到计数门限后允许跟随。 */
 
 #define ENC_2PI                 (6.28318530718f)
 #define ENC_INV_2PI             (0.15915494309f)
@@ -57,7 +75,7 @@ Enc_Data_t g_enc;
 /* SPI 句柄（本模块私有，不依赖 CubeMX 的 hspi1） */
 static SPI_HandleTypeDef s_spi;
 
-/* ---- SPI DMA 异步收发缓冲与状态（无中断，仅 20 kHz ISR 访问） ---- */
+/* SPI DMA 收发缓冲。采样运行期间由 ADC 中断推进。 */
 static const uint8_t     s_spi_tx_buf[6] = { 0xA0u, 0x03u, 0x00u, 0x00u, 0x00u, 0x00u };
 static volatile uint8_t  s_spi_rx_buf[6];
 static volatile uint8_t  s_dma_armed = 0u;      /* 1 = 已发出一笔 6 字节 DMA 等待下拍收割 */
@@ -94,9 +112,8 @@ static float    s_lpf_a1 = 0.0f, s_lpf_a2 = 0.0f;
 static float    s_mfilt_y = -1.0f;              /* −1 = 还没初始化 */
 
 
-/* ============================================================================
- *  内部：SPI1 DMA 无中断流水线（开头收割 + 结尾触发，彻底免疫中断抢占与 OVR 死锁）
- * ==========================================================================*/
+/* SPI1 DMA 由采样中断轮询完成状态。超时和异常由反馈有效性逻辑处理。 */
+/* 函数名  Enc_ClearSpiRx()    功能  清理 SPI 接收状态 */
 static void Enc_ClearSpiRx(void)
 {
     uint32_t guard = 8u;
@@ -112,6 +129,7 @@ static void Enc_ClearSpiRx(void)
     }
 }
 
+/* 函数名  Enc_StopDmaAndReleaseCs()    功能  停止本次传输并释放片选 */
 static void Enc_StopDmaAndReleaseCs(void)
 {
     uint32_t guard = 100u;
@@ -132,6 +150,7 @@ static void Enc_StopDmaAndReleaseCs(void)
     s_dma_armed = 0u;
 }
 
+/* 函数名  Enc_StartDma()    功能  启动下一帧 SPI DMA */
 static void Enc_StartDma(void)
 {
     uint32_t guard = 100u;
@@ -166,6 +185,7 @@ static void Enc_StartDma(void)
 /* ============================================================================
  *  初始化
  * ==========================================================================*/
+/* 函数名  Enc_Init()    功能  配置接口并预读角度 */
 void Enc_Init(void)
 {
     GPIO_InitTypeDef gpio = {0};
@@ -247,6 +267,7 @@ void Enc_Init(void)
 /* ============================================================================
  *  读一个角度（同步阻塞版：仅供 Init / Reset 等非高频路径调用）
  * ==========================================================================*/
+/* 函数名  Enc_ReadRaw()    功能  同步读取一帧单圈计数 */
 uint32_t Enc_ReadRaw(void)
 {
     uint8_t  rx[6] = { 0u };
@@ -292,11 +313,13 @@ uint32_t Enc_ReadRaw(void)
 }
 
 
+/* 函数名  Enc_IsHealthy()    功能  检查反馈链路是否可用 */
 uint8_t Enc_IsHealthy(void)
 {
     return (uint8_t)((g_enc.en != 0u) && (s_valid_ticks >= ENC_VALID_TICKS));
 }
 
+/* 函数名  Enc_DropFeedback()    功能  撤销反馈并清空估速历史 */
 static void Enc_DropFeedback(void)
 {
     s_valid_ticks = 0u;
@@ -305,6 +328,7 @@ static void Enc_DropFeedback(void)
     Enc_MechFiltered_Reset();
 }
 
+/* 函数名  Enc_SetEnabled()    功能  停机时切换编码器采样 */
 void Enc_SetEnabled(uint8_t en)
 {
     en = (uint8_t)(en != 0u);
@@ -319,6 +343,7 @@ void Enc_SetEnabled(uint8_t en)
 }
 
 /* 每拍只消费一笔传输。DMA 完成但角度突跳也当作无效样本。 */
+/* 函数名  Fit_ResetHistory()    功能  清除拟合误差历史 */
 static void Fit_ResetHistory(void)
 {
     g_enc.fit_count = 0u;
@@ -327,6 +352,7 @@ static void Fit_ResetHistory(void)
 }
 
 /* 对拟合角误差采用与原测速相同的六点差分，ADC 中断只查表和滤波。 */
+/* 函数名  Fit_Update()    功能  更新角度误差和速度修正量 */
 static void Fit_Update(void)
 {
     uint32_t code = g_enc.fit_dir < 0 ? ((0u - g_enc.raw) & (ENC_RES-1u)) : g_enc.raw;
@@ -354,6 +380,7 @@ static void Fit_Update(void)
     g_enc.fit_delta = y>40.0f?40.0f:(y< -40.0f?-40.0f:y);
 }
 
+/* 函数名  Enc_Update()    功能  处理前一帧并安排下一帧采样 */
 void Enc_Update(void)
 {
     int32_t d = 0;
@@ -446,7 +473,7 @@ void Enc_Update(void)
     rpm = s_rpm_raw;
     g_enc.rpm_raw = rpm;
 
-    /* ---- ③b 转速野值剔除（进低通前按物理加速度限幅，彻底拦住 ±100~300 rpm 突变尖峰） ---- */
+    /* ③b 低通前的转速变化率限制。 */
     if (s_rpm_init == 0u)
     {
         s_rpm_ok   = rpm;
@@ -465,7 +492,7 @@ void Enc_Update(void)
             }
             else
             {
-                /* 连续 1 ms 持续超限 → 确认为真实剧烈变化，直接跟随 */
+                /* 连续超限时退出本次斜率限制，避免长期跟不上输入。 */
                 s_rpm_run = 0u;
             }
         }
@@ -504,7 +531,7 @@ void Enc_Update(void)
     if (++s_ed_cnt >= ENC_DELTA_WIN)
     {
         s_ed_cnt = 0u;
-        g_enc.delta = s_ed_acc;                 /* int32：21 位下 4000 rpm 就有 27956 码 */
+        g_enc.delta = s_ed_acc;                 /* 多拍增量可能超过 int16_t 范围，保留有符号 32 位累加值。 */
         s_ed_acc = 0;
     }
 
@@ -516,6 +543,7 @@ void Enc_Update(void)
 /* ============================================================================
  *  角度换算
  * ==========================================================================*/
+/* 函数名  Enc_Theta()    功能  按方向、极对数和零点求电角度 */
 float Enc_Theta(float theta_off, float enc_dir, float pole)
 {
     float   th = (float)g_enc.raw * (ENC_2PI / ENC_RES_F);
@@ -535,6 +563,7 @@ float Enc_Theta(float theta_off, float enc_dir, float pole)
     return th;
 }
 
+/* 函数名  Enc_MechRad()    功能  换算单圈机械角（rad） */
 float Enc_MechRad(void)
 {
     float th = (float)g_enc.raw * (ENC_2PI / ENC_RES_F);
@@ -542,6 +571,7 @@ float Enc_MechRad(void)
     return th;
 }
 
+/* 函数名  Enc_MechRadDir()    功能  求带方向的机械角（rad） */
 float Enc_MechRadDir(float enc_dir)
 {
     float th = Enc_MechRad();
@@ -556,6 +586,7 @@ float Enc_MechRadDir(float enc_dir)
 /* ============================================================================
  *  位置环用的机械角（一阶低通，带方向统一）
  * ==========================================================================*/
+/* 函数名  Enc_MechFiltered()    功能  跨零连续地平滑机械角 */
 float Enc_MechFiltered(float Ts, float enc_dir, float offset)
 {
     float raw = Enc_MechRadDir(enc_dir) - offset;
@@ -579,6 +610,7 @@ float Enc_MechFiltered(float Ts, float enc_dir, float offset)
     return s_mfilt_y;
 }
 
+/* 函数名  Enc_MechFiltered_Reset()    功能  清除机械角滤波初值 */
 void Enc_MechFiltered_Reset(void)
 {
     s_mfilt_y = -1.0f;
@@ -588,6 +620,7 @@ void Enc_MechFiltered_Reset(void)
 /* ============================================================================
  *  复位 / 参数
  * ==========================================================================*/
+/* 函数名  Enc_Reset()    功能  复位测速历史和相关滤波状态 */
 void Enc_Reset(void)
 {
     Fit_ResetHistory();
@@ -612,6 +645,7 @@ void Enc_Reset(void)
     g_enc.delta = 0;
 }
 
+/* 函数名  Enc_SetLpfFc()    功能  限制截止频率并更新低通系数 */
 void Enc_SetLpfFc(float fc_hz)
 {
     float Ts, Wc, b0r, a0r;
@@ -632,6 +666,7 @@ void Enc_SetLpfFc(float fc_hz)
     s_lpf_a2 = (4.0f - 4.0f * SPD_LPF_ZETA * Wc * Ts + b0r) / a0r;
 }
 
+/* 函数名  Enc_GetLpfFc()    功能  查询测速低通截止频率（Hz） */
 float Enc_GetLpfFc(void)
 {
     return s_lpf_fc;

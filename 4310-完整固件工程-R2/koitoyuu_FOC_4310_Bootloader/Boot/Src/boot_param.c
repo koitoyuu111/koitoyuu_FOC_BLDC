@@ -1,3 +1,17 @@
+/*============================================================================
+ * 文件    boot_param.c    升级参数记录
+ *
+ * 函数索引
+ *   param_set_default()                在 RAM 建立默认记录
+ *   BootParam_Init()                   读取并检查升级参数页
+ *   BootParam_Get()                    返回当前记录缓存
+ *   BootParam_Save()                   重写参数页并回读检查
+ *   BootParam_SetUpgradeFlag()         设置升级请求位
+ *   BootParam_CommitFw()               记录镜像长度、校验值并清请求
+ *   BootParam_ClearUpgradeFlag()       清除已置位的请求
+ *   BootParam_HasUpgradeFlag()         查询是否存在升级请求
+ ============================================================================*/
+
 #include "boot_param.h"
 #include "boot_flash.h"
 #include "stm32g4xx_hal.h"
@@ -11,6 +25,7 @@ static uint8_t     s_init_done = 0u;
 #define PARAM_CRC_LEN   (16u)
 
 
+/* 函数名  param_set_default()    功能  在 RAM 建立默认记录 */
 static void param_set_default(BootParam_t *p)
 {
     memset(p, 0, sizeof(BootParam_t));
@@ -23,6 +38,7 @@ static void param_set_default(BootParam_t *p)
 /*==============================================================================
  *  读取
  *============================================================================*/
+/* 函数名  BootParam_Init()    功能  读取并检查升级参数页 */
 int BootParam_Init(void)
 {
     const BootParam_t *flash = (const BootParam_t *)PARAM_BASE_ADDR;
@@ -50,6 +66,7 @@ int BootParam_Init(void)
 }
 
 
+/* 函数名  BootParam_Get()    功能  返回当前记录缓存 */
 const BootParam_t *BootParam_Get(void)
 {
     if (s_init_done == 0u) { (void)BootParam_Init(); }
@@ -60,6 +77,7 @@ const BootParam_t *BootParam_Get(void)
 /*==============================================================================
  *  写入
  *============================================================================*/
+/* 函数名  BootParam_Save()    功能  重写参数页并回读检查 */
 int BootParam_Save(const BootParam_t *p)
 {
     int r;
@@ -94,6 +112,7 @@ int BootParam_Save(const BootParam_t *p)
 /*==============================================================================
  *  升级标志
  *============================================================================*/
+/* 函数名  BootParam_SetUpgradeFlag()    功能  设置升级请求位 */
 int BootParam_SetUpgradeFlag(uint32_t fw_len, uint32_t fw_crc)
 {
     BootParam_t p;
@@ -107,6 +126,7 @@ int BootParam_SetUpgradeFlag(uint32_t fw_len, uint32_t fw_crc)
 }
 
 
+/* 函数名  BootParam_CommitFw()    功能  记录镜像长度、校验值并清请求 */
 int BootParam_CommitFw(uint32_t fw_len, uint32_t fw_crc)
 {
     BootParam_t p;
@@ -120,6 +140,7 @@ int BootParam_CommitFw(uint32_t fw_len, uint32_t fw_crc)
 }
 
 
+/* 函数名  BootParam_ClearUpgradeFlag()    功能  清除已置位的请求 */
 int BootParam_ClearUpgradeFlag(void)
 {
     BootParam_t p;
@@ -136,6 +157,7 @@ int BootParam_ClearUpgradeFlag(void)
 }
 
 
+/* 函数名  BootParam_HasUpgradeFlag()    功能  查询是否存在升级请求 */
 uint32_t BootParam_HasUpgradeFlag(void)
 {
     if (s_init_done == 0u) { (void)BootParam_Init(); }

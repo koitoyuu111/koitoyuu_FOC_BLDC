@@ -25,7 +25,7 @@
 #define STSPIN_REG_STATUS           (0x80u)
 
 
-/* 三、LOCK 寄存器（Table 23）—— 这一段是整块代码最容易踩坑的地方 */
+/* 三、LOCK 寄存器与写保护控制。 */
 #define STSPIN_LOCK_UNLOCK          (0x5Au)
 #define STSPIN_LOCK_LOCK            (0x00u)
 
@@ -44,8 +44,7 @@
 
 /* 板上没有外部 3V3 LDO → 内部 LDO 保持使能，REG3V3_DIS 恒为 0 */
 
-/* 是否在初始化阶段强制切换 VCC 到 12V（0 = 保持芯片上电默认档位 8V，不做 12V 改档与拦截；
- * 1 = 强制解锁写 12V 并回读校验。现场实测写 12V 会导致该板 STSPIN 内部复位回 0x88/0x00） */
+/* STSPIN_CONFIG_VCC_12V 为 0 时保留既有 VCC 档位。置 1 时配置并校验 12 V。 */
 #ifndef STSPIN_CONFIG_VCC_12V
 #define STSPIN_CONFIG_VCC_12V       (0u)
 #endif
@@ -176,7 +175,7 @@ typedef struct
 extern uint8_t           Stspin_PowerUpStatus;  /* 上电后第 1 次读到的 STATUS */
 extern uint8_t           Stspin_AfterStatus;    /* 配置完成后读到的 STATUS */
 extern uint8_t           Stspin_LiveStatus;     /* 最近一次实时 STATUS 原始字节（0x60 刷新） */
-extern uint8_t           Stspin_Powmng;         /* POWMNG 回读（正常应为 0x02 = 12V）*/
+extern uint8_t           Stspin_Powmng;         /* POWMNG 寄存器回读值。按掩码解释档位与禁用位。 */
 extern uint8_t           Stspin_NfaultCfg;      /* NFAULT 配置寄存器回读 */
 extern HAL_StatusTypeDef Stspin_InitResult;     /* 总结果：HAL_OK = 全部成功 */
 extern uint8_t           Stspin_ErrorStep;      /* 粗粒度步骤码 0..7，见 STSPIN_STEP_xx */

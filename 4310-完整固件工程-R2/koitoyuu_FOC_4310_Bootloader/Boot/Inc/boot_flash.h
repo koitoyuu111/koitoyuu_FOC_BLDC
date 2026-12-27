@@ -1,31 +1,9 @@
 #ifndef __BOOT_FLASH_H_
 #define __BOOT_FLASH_H_
 
-/***********************************************************
-*  Bootloader —— Flash 底层（擦 / 写 / 校验 / App 合法性）
-*
-*  【芯片事实】STM32G431VB
-*    · Flash 128 KB，地址 0x08000000 ~ 0x0801FFFF
-*    · 单 Bank（无 Bank2），页大小 **2 KB**
-*    · 编程粒度 **双字 = 64 bit**（一次必须写 8 字节，且写前必须是 0xFF）
-*    · 擦除粒度 页（2 KB）
-*
-*  【分区】
-*      0x08000000 ─ 0x08006000   Bootloader   24 KB   ← 本工程，永不擦
-*      0x08006000 ─ 0x0801C000   App          88 KB   ← Keil IROM1 起始必须改成这个
-*      0x0801C000 ─ 0x0801C800   参数区        2 KB   （升级标志 + 固件长度 + CRC，第 56 页）
-*      0x0801C800 ─ 0x08020000   App 校准区   14 KB   （第 57~63 页，归 App 的 Calib.c 用）
-*                                                      · 0x0801F800 是 Calib_Data + 齿槽表所在页
-*                                                      · boot 只碰第 56 页，**绝不擦/写这一段**
-*
-*  【为什么参数区单独占一页】升级标志要能在掉电后保留，且不能和 App 共用页
-*    （擦 App 时会把同页的标志一起擦掉）。0x0801C000 起正好是页边界。
-*
-*  【为什么 PARAM_SIZE 只能是 2 KB】原来写成 16 KB，名义上把 0x0801C800~0x08020000
-*    也算进参数区 —— 那一段实际是 App 的校准页（0x0801F800）。虽然两边目前各用各的
-*    页、不冲突，但"参数区 16 KB"这个说法会让越界写不被发现（BootFlash_WriteRaw
-*    的边界检查就是按 PARAM_SIZE 判的）。收成 1 页 = 边界检查本身就排除越界。
-***********************************************************/
+/* boot_flash.h  STM32G431 的 Flash 边界，以下地址均含首尾。
+ * 0x08000000～0x08005FFF 为引导程序，0x08006000～0x0801BFFF 为 App。
+ * 第 56 页为升级参数。第 57～63 页留给应用，其中 59～60 为编码器拟合，61～62 为调参，63 为校准与齿槽。 */
 
 #include <stdint.h>
 
@@ -35,7 +13,7 @@
 
 #define APP_BASE_ADDR       (0x08006000u)
 #define APP_END_ADDR        (0x0801C000u)
-#define APP_MAX_SIZE        (APP_END_ADDR - APP_BASE_ADDR)      /* 0x16000 = 90112 B = 88 KB（写 96 KB 是错的） */
+#define APP_MAX_SIZE        (APP_END_ADDR - APP_BASE_ADDR)      /* 88 KiB，结束地址 APP_END_ADDR 不计入。 */
 
 #define PARAM_BASE_ADDR     (0x0801C000u)
 #define PARAM_SIZE          (2u * 1024u)                        /* ★ 只占第 56 页。再往后 0x0801C800~0x08020000
@@ -96,10 +74,7 @@ uint32_t BootCrc32_Update(uint32_t crc, const uint8_t *buf, uint32_t len);
 ***********************************************************/
 uint32_t BootCrc32_Calc(uint32_t addr, uint32_t len);
 
-/***********************************************************
-* @brief  App 是否可跳转（三条判据见 .c 里的注释）
-* @return 1 = 可跳转，0 = 不可
-***********************************************************/
+/* @brief 判断 App 是否可跳转。检查初始栈、复位向量和 Thumb 位，有固件长度记录时还校验长度与 CRC32。 */
 uint8_t BootApp_RejectReason(void);
 int BootApp_IsValid(void);
 
@@ -112,16 +87,8 @@ int BootApp_IsValid(void);
 ***********************************************************/
 int BootFlash_EraseParamPage(void);
 
-/***********************************************************
-* @brief  写任意 Flash 地址（不限 App 区，供参数区使用）
-* @param  addr  必须 8 字节对齐，且落在 0x08000000 ~ 0x0801FFFF
-* @param  buf   源数据
-* @param  len   长度（不要求 8 的倍数，末尾补 0xFF）
-* @return BOOT_OK / BOOT_ERR_*
-*
-*  ⚠ 这个函数**不做**"是否在 App 区"的检查 —— 误用会写坏 bootloader 自己。
-*    只给 boot_param.c 用，别在协议解析里直接调。
-***********************************************************/
+/* @brief 写入升级参数页。addr 须按 8 字节对齐，写入范围受 PARAM_BASE_ADDR 和 PARAM_SIZE 限制。
+ * 末尾不满双字时补 0xFF。返回 BOOT_OK 或 BOOT_ERR_*。 */
 int BootFlash_WriteRaw(uint32_t addr, const uint8_t *buf, uint32_t len);
 
 #endif /* __BOOT_FLASH_H_ */

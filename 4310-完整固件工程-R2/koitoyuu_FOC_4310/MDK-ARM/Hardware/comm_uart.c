@@ -1,10 +1,22 @@
+/*============================================================================
+ * 文件    comm_uart.c    可选的 USART 与 DMA 通路
+ *
+ * 函数索引
+ *   CommUart_SetRxHandler()            注册逐字节接收回调
+ *   CommUart_SetTxDoneHandler()        注册发送完成回调
+ *   CommUart_Init()                    配置串口、引脚、DMA 与中断
+ *   CommUart_RxDrain()                 消费环形接收缓冲中新到的字节
+ *   CommUart_Tx()                      尝试启动一笔 DMA 发送
+ *   CommUart_Busy()                    查询当前是否有发送任务
+ *   CommUart_Abort()                   中断当前发送
+ *   COMM_UART_IRQHandler()             处理串口空闲、完成及异常事件
+ ============================================================================*/
+
 #include "comm_uart.h"
 
 #if COMM_EN_UART
 
-/* ============================================================================
- *  移植点（换串口 / 换 MCU 只改这一段）
- * ==========================================================================*/
+/* 板级串口配置。移植时一并核对时钟源、DMA 通道与向量表。 */
 #define COMM_UART_BAUD          (2000000u)      /* 波特率，改这里就生效 */
 
 #define COMM_UART               USART1          /* 外设实例 */
@@ -40,7 +52,9 @@ static Comm_RxByteFn    s_rx_fn = 0;
 static Comm_DoneFn      s_tx_done_fn = 0;
 
 
+/* 函数名  CommUart_SetRxHandler()    功能  注册逐字节接收回调 */
 void CommUart_SetRxHandler(Comm_RxByteFn fn)    { s_rx_fn = fn; }
+/* 函数名  CommUart_SetTxDoneHandler()    功能  注册发送完成回调 */
 void CommUart_SetTxDoneHandler(Comm_DoneFn fn)  { s_tx_done_fn = fn; }
 
 
@@ -50,6 +64,7 @@ void CommUart_SetTxDoneHandler(Comm_DoneFn fn)  { s_tx_done_fn = fn; }
  *  完全自包含：时钟 / GPIO / 波特率 / DMA / NVIC 都在这里配。
  *  就算 main 里还留着 CubeMX 的 MX_USART1_UART_Init()，也会被这里覆盖。
  * ==========================================================================*/
+/* 函数名  CommUart_Init()    功能  配置串口、引脚、DMA 与中断 */
 void CommUart_Init(void)
 {
     GPIO_InitTypeDef gpio = {0};
@@ -132,6 +147,7 @@ void CommUart_Init(void)
 /* ============================================================================
  *  接收：把 DMA 环形缓冲里的新字节排空
  * ==========================================================================*/
+/* 函数名  CommUart_RxDrain()    功能  消费环形接收缓冲中新到的字节 */
 uint16_t CommUart_RxDrain(void)
 {
     /* CNDTR 是"还剩多少没搬"，所以写入位置 = 缓冲大小 − 剩余 */
@@ -161,6 +177,7 @@ uint16_t CommUart_RxDrain(void)
  *  这里只启动 DMA；真正的"线上发完"靠 USART 的 TC 中断收尾
  *  （DMA 搬完只是把最后一字节塞进 TDR，移位寄存器还在往外发）。
  * ==========================================================================*/
+/* 函数名  CommUart_Tx()    功能  尝试启动一笔 DMA 发送 */
 uint8_t CommUart_Tx(const uint8_t *p, uint16_t len)
 {
     if ((p == 0) || (len == 0u)) { return 0u; }
@@ -189,11 +206,13 @@ uint8_t CommUart_Tx(const uint8_t *p, uint16_t len)
     return 1u;
 }
 
+/* 函数名  CommUart_Busy()    功能  查询当前是否有发送任务 */
 uint8_t CommUart_Busy(void)
 {
     return s_tx_busy;
 }
 
+/* 函数名  CommUart_Abort()    功能  中断当前发送 */
 void CommUart_Abort(void)
 {
     COMM_UART_DMA_TX_CH->CCR &= ~DMA_CCR_EN;
@@ -208,6 +227,7 @@ void CommUart_Abort(void)
  *
  *  全部现场判断，不调 HAL_UART_IRQHandler、不写 HAL_UART_TxCpltCallback。
  * ==========================================================================*/
+/* 函数名  COMM_UART_IRQHandler()    功能  处理串口空闲、完成及异常事件 */
 void COMM_UART_IRQHandler(void)
 {
     uint32_t isr = COMM_UART->ISR;
@@ -249,12 +269,19 @@ void COMM_UART_IRQHandler(void)
 
 CommUart_Stat_t g_uart_stat;
 
+/* 函数名  CommUart_SetRxHandler()    功能  端口关闭时保留的兼容入口 */
 void     CommUart_SetRxHandler(Comm_RxByteFn fn)    { (void)fn; }
+/* 函数名  CommUart_SetTxDoneHandler()    功能  端口关闭时保留的兼容入口 */
 void     CommUart_SetTxDoneHandler(Comm_DoneFn fn)  { (void)fn; }
+/* 函数名  CommUart_Init()    功能  端口关闭时保留的兼容入口 */
 void     CommUart_Init(void)                        { }
+/* 函数名  CommUart_Tx()    功能  端口关闭时保留的兼容入口 */
 uint8_t  CommUart_Tx(const uint8_t *p, uint16_t len) { (void)p; (void)len; return 0u; }
+/* 函数名  CommUart_Busy()    功能  端口关闭时保留的兼容入口 */
 uint8_t  CommUart_Busy(void)                        { return 0u; }
+/* 函数名  CommUart_Abort()    功能  端口关闭时保留的兼容入口 */
 void     CommUart_Abort(void)                       { }
+/* 函数名  CommUart_RxDrain()    功能  端口关闭时保留的兼容入口 */
 uint16_t CommUart_RxDrain(void)                     { return 0u; }
 
 #endif /* COMM_EN_UART */

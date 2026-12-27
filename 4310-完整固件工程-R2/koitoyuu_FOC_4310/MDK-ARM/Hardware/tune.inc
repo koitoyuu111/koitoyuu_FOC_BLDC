@@ -1,3 +1,24 @@
+/*============================================================================
+ * 文件    tune.inc    参数事务与掉电保存
+ *
+ * 函数索引
+ *   Tune_Crc()                         计算记录校验值
+ *   Tune_Tag()                         生成参数快照标记
+ *   Tune_Read()                        读取当前参数到数组
+ *   Tune_Valid()                       检查待应用参数的取值范围
+ *   Tune_Apply()                       应用通过检查的参数
+ *   Tune_Page()                        定位调参记录所在页
+ *   Tune_Write()                       写入指定调参槽位
+ *   Tune_Check()                       检查记录完整性
+ *   Tune_Decode()                      兼容解码新旧记录
+ *   Tune_Load()                        加载调参及拟合记录
+ *   Tune_Save()                        写入新记录并核对
+ *   Tune_Stopped()                     检查是否允许停机操作
+ *   Reply_Words()                      发送协议字形式的应答
+ *   Tune_Reply()                       构造指定参数页或状态应答
+ *   Tune_Dispatch()                    分发参数查询、暂存、应用和保存
+ ============================================================================*/
+
 /* 此文件由 vofa_cmd.c 在主循环侧包含。调参页不存运动目标、模式、使能命令或标定记录。 */
 #include <string.h>
 #define TUNE_VERSION 30100u
@@ -28,6 +49,7 @@ static uint8_t tune_tx, tune_code, tune_slot, tune_legacy;
 static uint32_t tune_time, tune_seq, tune_base, tune_snapshot;
 static uint8_t tune_flags;
 
+/* 函数名  Tune_Crc()    功能  计算记录校验值 */
 static uint32_t Tune_Crc(const void *ptr, uint32_t n)
 {
     const uint8_t *p = (const uint8_t *)ptr;
@@ -39,11 +61,13 @@ static uint32_t Tune_Crc(const void *ptr, uint32_t n)
     return ~crc;
 }
 
+/* 函数名  Tune_Tag()    功能  生成参数快照标记 */
 static uint32_t Tune_Tag(const float *v)
 {
     return Tune_Crc(v, TUNE_N * sizeof(float)) & TUNE_MASK;
 }
 
+/* 函数名  Tune_Read()    功能  读取当前参数到数组 */
 static void Tune_Read(float *v)
 {
     tune_lpf = Enc_GetLpfFc();
@@ -61,6 +85,7 @@ static void Tune_Read(float *v)
 #undef RO
 }
 
+/* 函数名  Tune_Valid()    功能  检查待应用参数的取值范围 */
 static uint8_t Tune_Valid(const float *v)
 {
     uint32_t i,bits;
@@ -76,6 +101,7 @@ static uint8_t Tune_Valid(const float *v)
     return 1;
 }
 
+/* 函数名  Tune_Apply()    功能  应用通过检查的参数 */
 static void Tune_Apply(const float *v)
 {
     /* 只在启动 PWM 之前或确认停机后应用。 */
@@ -91,10 +117,12 @@ static void Tune_Apply(const float *v)
 }
 
 #ifndef TUNE_SIM
+/* 函数名  Tune_Page()    功能  定位调参记录所在页 */
 static const TuneRecord *Tune_Page(uint8_t page)
 {
     return (const TuneRecord *)(FLASH_BASE + (uint32_t)page * 2048u);
 }
+/* 函数名  Tune_Write()    功能  写入指定调参槽位 */
 static uint8_t Tune_Write(uint8_t page,const TuneRecord *rec)
 {
     FLASH_EraseInitTypeDef erase={0};
@@ -121,7 +149,9 @@ static uint8_t Tune_Write(uint8_t page,const TuneRecord *rec)
 #else
 static TuneRecord tune_sim[2];
 static uint8_t tune_fail;
+/* 函数名  Tune_Page()    功能  定位调参记录所在页 */
 static const TuneRecord *Tune_Page(uint8_t page) { return &tune_sim[page-TUNE_PAGE0]; }
+/* 函数名  Tune_Write()    功能  写入指定调参槽位 */
 static uint8_t Tune_Write(uint8_t page,const TuneRecord *rec)
 {
     memcpy(&tune_sim[page-TUNE_PAGE0],rec,tune_fail?32:sizeof(*rec));
@@ -129,12 +159,14 @@ static uint8_t Tune_Write(uint8_t page,const TuneRecord *rec)
 }
 #endif
 
+/* 函数名  Tune_Check()    功能  检查记录完整性 */
 static uint8_t Tune_Check(const TuneRecord *r)
 {
     return r->magic==TUNE_MAGIC && r->version==TUNE_VERSION &&
         r->seal==~r->seq && r->crc==Tune_Crc(r,sizeof(*r)-8) && Tune_Valid(r->values);
 }
 /* 仅解码到 RAM，上电不擦除旧参数页。 */
+/* 函数名  Tune_Decode()    功能  兼容解码新旧记录 */
 static uint8_t Tune_Decode(const TuneRecord *page, float *values)
 {
     TuneRecord30 old;
@@ -156,6 +188,7 @@ static uint8_t Tune_Decode(const TuneRecord *page, float *values)
 }
 
 static void Fit_Load(void);
+/* 函数名  Tune_Load()    功能  加载调参及拟合记录 */
 void Tune_Load(void)
 {
     uint8_t page;
@@ -177,6 +210,7 @@ void Tune_Load(void)
     Fit_Load();
 }
 
+/* 函数名  Tune_Save()    功能  写入新记录并核对 */
 static uint8_t Tune_Save(const float *v)
 {
     TuneRecord rec;
@@ -195,12 +229,14 @@ static uint8_t Tune_Save(const float *v)
     return 1;
 }
 
+/* 函数名  Tune_Stopped()    功能  检查是否允许停机操作 */
 static uint8_t Tune_Stopped(void)
 {
     return !s_estop && M0_Param.State==moto_Stop && !Calib_AutoBusy() && !Cog_AutoBusy() &&
         !M0_Param.smo_cal_on && !Vofa_ProtoStopPending();
 }
 
+/* 函数名  Reply_Words()    功能  发送协议字形式的应答 */
 static void Reply_Words(uint32_t *f)
 {
     uint32_t i;
@@ -218,6 +254,7 @@ static void Reply_Words(uint32_t *f)
 
 /* 0x70 每页读取五个浮点位模式，第 0 页锁定快照。
  * 第 127 页查询暂存事务，参数应答与状态应答使用不同的类型编号。 */
+/* 函数名  Tune_Reply()    功能  构造指定参数页或状态应答 */
 static void Tune_Reply(uint32_t request)
 {
     uint32_t f[13]={0}, i, pos=(request&127u)*5u;
@@ -240,6 +277,7 @@ static void Tune_Reply(uint32_t request)
     Reply_Words(f);
 }
 
+/* 函数名  Tune_Dispatch()    功能  分发参数查询、暂存、应用和保存 */
 static uint8_t Tune_Dispatch(uint8_t id,float val)
 {
     uint32_t arg=0, now=HAL_GetTick();

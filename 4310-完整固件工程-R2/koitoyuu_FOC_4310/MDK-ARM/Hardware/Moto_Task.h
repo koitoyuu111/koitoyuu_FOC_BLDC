@@ -1,3 +1,10 @@
+/*============================================================================
+ * 文件    Moto_Task.h    调度接口
+ *
+ * 函数索引
+ *   Moto_StopInvalidFeedback()         反馈无效时记录原因并请求停机
+ ============================================================================*/
+
 #ifndef __MOTO_TASK_H_
 #define __MOTO_TASK_H_
 
@@ -8,6 +15,7 @@
 /**** 对外接口（供 vofa_cmd / Moto.c 调用）****/
 /* 数值或反馈无效时复用协议中的停机原因 8。先撤销给定再走统一停止路径，
  * 由 Moto_Set_State 清积分、撤销轨迹并写零占空比，不在中断中自动重启。 */
+/* 函数名  Moto_StopInvalidFeedback()    功能  反馈无效时记录原因并请求停机 */
 static inline void Moto_StopInvalidFeedback(void)
 {
     g_stop_reason = 8u;
@@ -57,13 +65,10 @@ extern float g_sl_align_off;
 /* 0x67 切换后的"静默期"计数器（拍，20 kHz）。 */
 extern uint16_t g_sl_settle;
 
-/* 无感速度环的【目标斜坡当前值】（rpm）。
- * 0x64 改的是 spd_target_rpm（终值），速度环实际跟的是这个斜坡值，
- * 按 SL_SPD_SLEW_RPM_S（200 rpm/s）爬过去。 */
+/* 无感速度参考（rpm）。IF_RAMP_BYPASS_SL 非零时直通，否则按斜率跟随目标。 */
 extern float g_sl_spd_ref;
 
-/* 无感自动切换的诊断值（组5 ch11 显示）：
- * −1 = 没使能或模式不对 ；0 = 判据不满足 ；1~3999 = 正在计确认拍数 */
+/* 组 5 的 CH11，当前窗口满足率（%）。禁用或非适用模式时为 −1。 */
 extern float g_sl_auto_dbg;
 
 

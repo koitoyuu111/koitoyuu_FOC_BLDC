@@ -181,7 +181,7 @@ static int8_t CDC_Receive_FS(uint8_t* Buf, uint32_t *Len)
   /* 把收到的字节喂给协议状态机（和 USART1 共用一份）。 */
   CommUsb_RxBytes(Buf, *Len);
 
-  /* OTA 探测 —— 收到 'O''T''A' 0x01 就让位给 bootloader。 */
+  /* 本次 CDC 数据块以 OTA 和 0x01 开头时仅置请求位，停机和写标志由主循环处理。 */
   if ((*Len >= 4u) &&
       (Buf[0] == (uint8_t)'O') && (Buf[1] == (uint8_t)'T') &&
       (Buf[2] == (uint8_t)'A') && (Buf[3] == 0x01u))

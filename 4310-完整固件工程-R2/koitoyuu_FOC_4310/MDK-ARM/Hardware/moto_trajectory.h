@@ -1,9 +1,19 @@
+/*============================================================================
+ * 文件    moto_trajectory.h    单轴离散轨迹计算
+ * 入口    Trajectory_Step()
+ * 每轴独立持有 MotoTrajectory 状态，首次使用前复位。
+ * 仅依赖标准数学与整数类型，不读写板级寄存器。
+ *
+ * 函数索引
+ *   Trajectory_Reset()               把一条轨迹复位到给定起点
+ *   Trajectory_SmoothRpm()           对速度做 32 点等权滑动平均
+ *   Trajectory_Advance()             补回逐拍积分时损失的浮点位移
+ *   Trajectory_Step()                按制动距离与加速度限制推进一拍轨迹
+ ============================================================================*/
+
 #ifndef MOTO_TRAJECTORY_H
 #define MOTO_TRAJECTORY_H
 
-/* 与板卡、编码器和中断无关的单轴轨迹规划器。C99，每轴持有一份状态。
- * 输入为连续机械角（度）、机械转速（RPM）、加速度上限（RPM/s）和固定周期（秒）。
- * 调用方负责跨圈、目标行程校验及停机。返回错误后必须重新初始化再运行。 */
 #include <math.h>
 #include <stdint.h>
 
@@ -25,6 +35,13 @@ typedef struct {
     uint8_t tail_ticks;        /* 距最后一次非零输入移出窗口还剩几拍 */
 } MotoTrajectory;
 
+/***********************************************************
+ * 函数名  Trajectory_Reset()
+ * @brief  把一条轨迹复位到给定起点
+ * @param  axis 指向本轴状态，start_deg 为初始连续角，单位度。
+ * 输出    清零速度、加速度、舍入余量和滤波计数。
+ * @note   未写过的历史按零处理，不需要逐项清空数组。
+ ***********************************************************/
 static inline void Trajectory_Reset(MotoTrajectory *axis, float start_deg)
 {
     axis->path_deg = axis->ref_deg = start_deg;
@@ -34,8 +51,13 @@ static inline void Trajectory_Reset(MotoTrajectory *axis, float start_deg)
     axis->write_index = axis->used = axis->tail_ticks = 0u;
 }
 
-/* 32 点等权 FIR。每次只处理进出窗口的两个值，开销不随历史长度增加。
- * 分母始终为 32，首拍从静止起步。1 kHz 时群延迟 15.5 ms。 */
+/***********************************************************
+ * 函数名  Trajectory_SmoothRpm()
+ * @brief  对速度做 32 点等权滑动平均
+ * @param  axis 提供环形历史，input_rpm 为未平滑的速度。
+ * @return 返回平滑速度，单位 RPM，维护窗口索引与尾拍计数。
+ * @note   每拍只更新一个样本。默认 1 kHz 时群延迟为 15.5 ms。
+ ***********************************************************/
 static inline float Trajectory_SmoothRpm(MotoTrajectory *axis, float input_rpm)
 {
     float old_rpm = 0.0f;
@@ -53,8 +75,13 @@ static inline float Trajectory_SmoothRpm(MotoTrajectory *axis, float input_rpm)
     return axis->mean_rpm;
 }
 
-/* 例如多圈远离零点后，小于单精度分辨率的单拍位移会被舍掉。
- * 记录本拍未累加进去的差额，下次补回。两个积分器各用一份余量。 */
+/***********************************************************
+ * 函数名  Trajectory_Advance()
+ * @brief  补回逐拍积分时损失的浮点位移
+ * @param  position_deg 与 residue_deg 指向位置和上次余量，step_deg 是本拍位移。
+ * 输出    原地更新连续角和新余量，单位均为度。
+ * @note   原始路径与平滑路径各有独立余量，运行中改目标时保留。
+ ***********************************************************/
 static inline void Trajectory_Advance(float *position_deg, float *residue_deg, float step_deg)
 {
     float delta_deg = step_deg + *residue_deg;
@@ -63,8 +90,13 @@ static inline void Trajectory_Advance(float *position_deg, float *residue_deg, f
     *position_deg = next_deg;
 }
 
-/* 运行中允许改变目标，平滑开关须停机改变并复位。完成仅代表轨迹已到终点，
- * 实际到位还要检查反馈误差与速度。调用方传入已分配、已复位的 axis。 */
+/***********************************************************
+ * 函数名  Trajectory_Step()
+ * @brief  按制动距离与加速度限制推进一拍轨迹
+ * @param  axis 为已复位状态，goal_deg 为连续目标。max_rpm、max_accel_rpm_s 是速度与加速度上限。
+ * @return TRAJ_MOVING 仍在规划，TRAJ_DONE 轨迹已结束，TRAJ_INVALID 须停机复位。
+ * @note   dt_s 为固定周期，smooth 为平滑开关。轨迹结束不等于转子已经到位。
+ ***********************************************************/
 static inline enum TrajectoryResult Trajectory_Step(MotoTrajectory *axis, float goal_deg,
         float max_rpm, float max_accel_rpm_s, float dt_s, uint8_t smooth)
 {

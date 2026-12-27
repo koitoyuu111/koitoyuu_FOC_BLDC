@@ -1,3 +1,17 @@
+/*============================================================================
+ * 文件    boot_flash.c    引导程序的 Flash 访问
+ *
+ * 函数索引
+ *   BootFlash_EraseApp()               按固件长度擦除 App 页
+ *   BootFlash_Write()                  按双字写入应用区
+ *   BootCrc32_Update()                 增量更新 CRC32
+ *   BootCrc32_Calc()                   计算指定存储区的 CRC32
+ *   BootApp_RejectReason()             检查向量与可用镜像记录并返回拒绝原因
+ *   BootApp_IsValid()                  判断应用是否可跳转
+ *   BootFlash_EraseParamPage()         擦除第 56 页
+ *   BootFlash_WriteRaw()               向升级参数页写入数据
+ ============================================================================*/
+
 #include "boot_flash.h"
 #include "boot_param.h"
 #include "stm32g4xx_hal.h"
@@ -10,10 +24,7 @@
 *    · 编程必须 8 字节对齐、双字粒度、目标必须已擦成 0xFF
 ***********************************************************/
 
-/* ---- CRC32 半字节查表（16 项 = 64 B，比 256 项省 960 B Flash）----
- * 多项式 0xEDB88320（反射），和 zlib.crc32 / 以太网 CRC32 完全一致。
- * 每字节查两次表（高 4 位、低 4 位），比逐位快约 4 倍，
- * 但比 256 项全表只慢 1.6 倍 —— bootloader 空间紧张，这个折中值得。 */
+/* 反射 CRC32 使用 16 项查找表，每个字节先处理低四位，再处理高四位。 */
 static const uint32_t s_crc_tab16[16] =
 {
     0x00000000u, 0x1DB71064u, 0x3B6E20C8u, 0x26D930ACu,
@@ -26,6 +37,7 @@ static const uint32_t s_crc_tab16[16] =
 /*==============================================================================
  *  擦除 App 区
  *============================================================================*/
+/* 函数名  BootFlash_EraseApp()    功能  按固件长度擦除 App 页 */
 int BootFlash_EraseApp(uint32_t fw_len)
 {
     FLASH_EraseInitTypeDef e;
@@ -60,6 +72,7 @@ int BootFlash_EraseApp(uint32_t fw_len)
 /*==============================================================================
  *  写入 App 区（内部按双字拼装）
  *============================================================================*/
+/* 函数名  BootFlash_Write()    功能  按双字写入应用区 */
 int BootFlash_Write(uint32_t addr, const uint8_t *buf, uint32_t len)
 {
     uint32_t i;
@@ -116,6 +129,7 @@ int BootFlash_Write(uint32_t addr, const uint8_t *buf, uint32_t len)
 /*==============================================================================
  *  CRC32
  *============================================================================*/
+/* 函数名  BootCrc32_Update()    功能  增量更新 CRC32 */
 uint32_t BootCrc32_Update(uint32_t crc, const uint8_t *buf, uint32_t len)
 {
     if (buf == NULL) { return crc; }
@@ -129,6 +143,7 @@ uint32_t BootCrc32_Update(uint32_t crc, const uint8_t *buf, uint32_t len)
     return crc;
 }
 
+/* 函数名  BootCrc32_Calc()    功能  计算指定存储区的 CRC32 */
 uint32_t BootCrc32_Calc(uint32_t addr, uint32_t len)
 {
     uint32_t crc = BootCrc32_Update(0xFFFFFFFFu, (const uint8_t *)addr, len);
@@ -139,6 +154,7 @@ uint32_t BootCrc32_Calc(uint32_t addr, uint32_t len)
 /*==============================================================================
  *  App 合法性判断
  *============================================================================*/
+/* 函数名  BootApp_RejectReason()    功能  检查向量与可用镜像记录并返回拒绝原因 */
 uint8_t BootApp_RejectReason(void)
 {
     /* 前两个字就是 Cortex-M 的向量表前两项 */
@@ -170,6 +186,7 @@ uint8_t BootApp_RejectReason(void)
     return 0u;
 }
 
+/* 函数名  BootApp_IsValid()    功能  判断应用是否可跳转 */
 int BootApp_IsValid(void)
 {
     return BootApp_RejectReason() == 0u;
@@ -179,6 +196,7 @@ int BootApp_IsValid(void)
 /*==============================================================================
  *  擦参数区（单独一页）
  *============================================================================*/
+/* 函数名  BootFlash_EraseParamPage()    功能  擦除第 56 页 */
 int BootFlash_EraseParamPage(void)
 {
     FLASH_EraseInitTypeDef e;
@@ -202,9 +220,8 @@ int BootFlash_EraseParamPage(void)
 }
 
 
-/*==============================================================================
- *  写任意地址（供参数区用，不做 App 区检查）
- *============================================================================*/
+/* 写升级参数页，按双字编程。 */
+/* 函数名  BootFlash_WriteRaw()    功能  向升级参数页写入数据 */
 int BootFlash_WriteRaw(uint32_t addr, const uint8_t *buf, uint32_t len)
 {
     uint32_t i;
@@ -212,11 +229,7 @@ int BootFlash_WriteRaw(uint32_t addr, const uint8_t *buf, uint32_t len)
     if (buf == NULL)                              { return BOOT_ERR_PARAM; }
     if (len == 0u)                                { return BOOT_OK; }
     if ((addr & (FLASH_DW_SIZE - 1u)) != 0u)      { return BOOT_ERR_PARAM; }
-    /* ★★ 2026-11-14：把范围收到【参数区那一页】。
-     *   原来只判 addr >= BOOT_BASE_ADDR，等于允许写到 bootloader 自己
-     *   （0x08000000~0x08006000）和 App 区 —— 万一调用点传错地址就是把固件写坏，
-     *   而且擦/写的都是"永久性"损坏。本函数唯一的调用者是 boot_param.c，
-     *   它只写 PARAM_BASE_ADDR，所以收紧不会影响任何正常路径。 */
+    /* 参数写入仅允许落在第 56 页，应用镜像由 BootFlash_Write 处理。 */
     if (addr < PARAM_BASE_ADDR)                   { return BOOT_ERR_PARAM; }
     if ((addr + len) > (PARAM_BASE_ADDR + PARAM_SIZE)) { return BOOT_ERR_PARAM; }
 

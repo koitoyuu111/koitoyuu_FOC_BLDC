@@ -1,3 +1,17 @@
+/*============================================================================
+ * 文件    boot_proto.c    升级协议状态机
+ *
+ * 函数索引
+ *   crc16_ccitt()                      更新帧 CRC16
+ *   le32()                             读取小端 32 位整数
+ *   le16()                             读取小端 16 位整数
+ *   BootProto_Init()                   复位接收状态和超时起点
+ *   BootProto_Feed()                   逐字节解析命令与数据帧
+ *   BootProto_Run()                    执行擦除、编程、终检和超时判断
+ *   BootProto_GetProgress()            按已写长度计算进度百分比
+ *   BootProto_IsActive()               查询升级会话是否已开始
+ ============================================================================*/
+
 #include "boot_proto.h"
 #include "boot.h"
 #include "boot_flash.h"
@@ -6,16 +20,8 @@
 #include "stm32g4xx_hal.h"
 #include <string.h>
 
-/***********************************************************
-*  【一个关键设计：为什么擦除和写 Flash 不放在 Feed() 里】
-*    Feed() 是逐字节调用的，字节流来自 USB 环形缓冲。
-*    擦一页 Flash 要 ~10 ms，写一块 1 KB 要 ~1 ms（128 个双字）。
-*    如果在这期间不取缓冲，4 KB 的环形缓冲（约 4 帧）很快就被灌满，
-*    后面的字节直接丢 —— 表现为"传到一半就失败"。
-*    所以 Feed() 只做"组帧 + 校验"，把擦/写推迟到 Run()，
-*    由主循环在"缓冲已经空了"的时候执行。
-*  ⚠ 上位机必须发一块等一个 ACK，不能连续猛灌。协议本身就要求这样。
-***********************************************************/
+/* boot_proto.c  BootProto_Feed 解析字节并登记待办动作，BootProto_Run 在主循环执行擦写和最终校验。
+ * 主机应按帧等待应答，避免连续发送覆盖待处理的数据。 */
 
 /* ---- 帧头 ---- */
 #define HDR_O           (0x4Fu)     /* 'O' */
@@ -73,6 +79,7 @@ static uint32_t s_last_ms;              /* 最后一次收到字节的时刻 */
 /*==============================================================================
  *  CRC16 / CCITT-FALSE（多项式 0x1021，初值 0xFFFF，不反射，不终值异或）
  *============================================================================*/
+/* 函数名  crc16_ccitt()    功能  更新帧 CRC16 */
 static uint16_t crc16_ccitt(uint16_t crc, const uint8_t *p, uint32_t n)
 {
     uint8_t i;
@@ -89,6 +96,7 @@ static uint16_t crc16_ccitt(uint16_t crc, const uint8_t *p, uint32_t n)
     return crc;
 }
 
+/* 函数名  le32()    功能  读取小端 32 位整数 */
 static uint32_t le32(const uint8_t *p)
 {
     return  (uint32_t)p[0]
@@ -97,6 +105,7 @@ static uint32_t le32(const uint8_t *p)
          | ((uint32_t)p[3] << 24);
 }
 
+/* 函数名  le16()    功能  读取小端 16 位整数 */
 static uint16_t le16(const uint8_t *p)
 {
     return (uint16_t)((uint16_t)p[0] | ((uint16_t)p[1] << 8));
@@ -106,6 +115,7 @@ static uint16_t le16(const uint8_t *p)
 /*==============================================================================
  *  初始化
  *============================================================================*/
+/* 函数名  BootProto_Init()    功能  复位接收状态和超时起点 */
 void BootProto_Init(void)
 {
     s_state          = ST_IDLE;
@@ -132,6 +142,7 @@ void BootProto_Init(void)
 /*==============================================================================
  *  逐字节喂入
  *============================================================================*/
+/* 函数名  BootProto_Feed()    功能  逐字节解析命令与数据帧 */
 void BootProto_Feed(uint8_t b)
 {
     /* 仅空闲等待时响应主机 0x6F。升级数据中出现同样字节时不做处理。
@@ -341,6 +352,7 @@ void BootProto_Feed(uint8_t b)
 /*==============================================================================
  *  主循环：执行待办的擦除 / 写入 / 收尾
  *============================================================================*/
+/* 函数名  BootProto_Run()    功能  执行擦除、编程、终检和超时判断 */
 int BootProto_Run(void)
 {
     /* ---- ① 开始帧：擦除 App 区（约 0.6 秒）---- */
@@ -374,7 +386,7 @@ int BootProto_Run(void)
             return -1;
         }
 
-        /* 整片 CRC 在这里增量累加，和上位机算的必须是同一条数据流 */
+        /* 累计接收流 CRC，最终是否通过由 Flash 回读结果决定。 */
         s_crc_acc = BootCrc32_Update(s_crc_acc, s_buf, (uint32_t)s_n);
         s_recv   += (uint32_t)s_n;
         s_seq_exp++;
@@ -390,17 +402,7 @@ int BootProto_Run(void)
 
         s_pending_finish = 0u;
 
-        /* ★★★ 2026-11-14 关键修复：CRC 必须从 **Flash 回读**，不能用在 RAM 里累加的那个。
-         *
-         *  【原来的 bug】s_crc_acc 累加的是"收到的字节"（s_buf 的内容），
-         *    和"实际写进 Flash 的字节"不是一回事。实测出现过：
-         *    61 块全部回 ACK（每帧 CRC16 都对），但 Flash 里数据是错的
-         *    —— 因为某次 HAL_FLASH_Program 静默失败（电源抖动/时序），
-         *    而校验拿 RAM 的数据算，照样通过 → 烧进去坏固件还报"成功"。
-         *
-         *  【现在】整片从 Flash 读出来重算 CRC32，和上位机给的比。
-         *    这样"写失败"一定会被抓到，而不是靠运气。
-         *  ⚠ 86 KB 回读 + CRC32 约 20 ms，相对于 0.6 秒擦除可以忽略。 */
+        /* 先核对实际接收长度，再从 App 起始地址回读指定长度，校验写入后的 CRC32。 */
         if (!s_active || !s_fw_len || s_fw_len > APP_MAX_SIZE || s_recv != s_fw_len)
         {
             BootUsb_SendByte(BOOT_NAK);
@@ -447,6 +449,7 @@ int BootProto_Run(void)
 }
 
 
+/* 函数名  BootProto_GetProgress()    功能  按已写长度计算进度百分比 */
 uint8_t BootProto_GetProgress(void)
 {
     if (s_fw_len == 0u) { return 0u; }
@@ -455,6 +458,7 @@ uint8_t BootProto_GetProgress(void)
 }
 
 
+/* 函数名  BootProto_IsActive()    功能  查询升级会话是否已开始 */
 uint8_t BootProto_IsActive(void)
 {
     return s_active;
