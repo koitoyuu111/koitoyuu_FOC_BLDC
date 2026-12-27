@@ -93,6 +93,11 @@ def build(uv4, merge_only=False):
             before = output.stat().st_mtime_ns if output.exists() else None
             rc = subprocess.run([str(uv4), "-r", target+".uvprojx", "-j0", "-o", log.name],
                                 cwd=cwd).returncode
+            # 发布脚本会自动清理临时工程，失败时先把诊断行保留到控制台。
+            if rc and log.is_file():
+                for line in log.read_bytes().splitlines():
+                    if b"warning" in line.lower() or b"error" in line.lower():
+                        print(line.decode("utf8", errors="replace"), flush=True)
             require(rc == 0 and log.is_file(), f"Keil returned {rc}. See {log}")
             report = log.read_bytes()
             require(b"0 Error(s), 0 Warning(s)" in report and output.is_file() and
