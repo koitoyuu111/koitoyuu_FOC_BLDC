@@ -106,8 +106,8 @@ def main():
                 joint == {**boot, **app, **{i: joint[i] for i in range(PARAM, PARAM+32)}}):
             raise ValueError("Inconsistent image set")
         _, size, crc = struct.unpack("<III", bytes(joint[i] for i in range(PARAM, PARAM+12)))
-        tune = project/"koitoyuu_FOC_4310/MDK-ARM/Hardware/tune.inc"
-        version = int(re.search(r"f\[3\]\s*=\s*(\d+)u", tune.read_text("utf8"))[1])
+        protocol = project/"koitoyuu_FOC_4310/MDK-ARM/Hardware/vofa.h"
+        version = int(re.search(r"#define\s+KOITOYUU_APP_VERSION\s+(\d+)u", protocol.read_text("utf8"))[1])
         release = f"{version//10000}.{version//100%100}.{version%100}"
         guides = publish_docs(project, stage, release, {
             "固件使用手册": "README.md", "固件代码结构": "固件代码结构.md", "固件更新记录": "固件更新记录.md",

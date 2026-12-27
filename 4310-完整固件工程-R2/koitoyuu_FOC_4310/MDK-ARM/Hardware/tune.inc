@@ -232,7 +232,7 @@ static void Tune_Reply(uint32_t request)
     f[0]=request>>7;
     f[1]=254;
     f[2]=request&127u;
-    f[3]=30501u;  /* 应用版本号，Flash 记录版本保持 30100 */
+    f[3]=KOITOYUU_APP_VERSION;  /* 应用版本号，Flash 记录版本保持 30100 */
     f[4]=tune_flags | ((uint32_t)tune_code<<8) | ((uint32_t)tune_tx<<16);
     f[5]=tune_seq;
     f[6]=TUNE_TOTAL;

@@ -4,7 +4,7 @@ static void Servo_Status(uint32_t *w)
 {
     uint32_t mask = __get_PRIMASK();
     __disable_irq();
-    w[3] = 30500u;
+    w[3] = KOITOYUU_APP_VERSION;
     w[4] = (M0_Param.State==moto_Stop ? 1u:0u) |
            (M0_Param.Mode==Position_Mode ? 2u:0u) |
            (M0_Param.State==moto_Start ? 4u:0u) |
