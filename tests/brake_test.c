@@ -9,6 +9,8 @@ struct Moto_Param M0_Param;
 Enc_Data_t g_enc;
 SMO_t SMO;
 uint8_t g_spd_div;
+volatile uint8_t g_stop_reason;
+void Moto_Set_State(enum Moto_State state) { M0_Param.State = state; }
 float Enc_MechRadDir(float dir) {return 0;}
 void Moto_Current_Loop(void) {}
 static void init(float rpm) {
@@ -22,6 +24,17 @@ static void init(float rpm) {
     g_enc.rpm=rpm;
 }
 int main(void) {
+    /* 错误反馈与损坏的积分量必须经停机路径退出，不可继续输出。 */
+    init(400);
+    M0_Param.State = moto_Start;
+    g_enc.rpm = NAN;
+    Moto_Speed_PI(400.0f);
+    assert(M0_Param.State == moto_Stop && g_stop_reason == 8u && !M0_Param.Iq_tgt);
+    init(400);
+    M0_Param.State = moto_Start;
+    M0_Param.spd_integ = INFINITY;
+    Moto_Speed_PI(400.0f);
+    assert(M0_Param.State == moto_Stop && g_stop_reason == 8u && !M0_Param.Iq_tgt);
     init(400);
     M0_Param.State=moto_Start;M0_Param.spd_en=1;M0_Param.calib_ok=1;
     M0_Param.vofa_grp=3;M0_Param.spd_target_rpm=400;

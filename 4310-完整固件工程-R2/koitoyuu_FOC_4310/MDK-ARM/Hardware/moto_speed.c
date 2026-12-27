@@ -1,5 +1,8 @@
-/* 速度环每两次电流中断执行一次。位置环和无感闭环复用速度 PI。
- * 只有有感纯速度模式使用设定值加权，位置模式单独选择测速补偿。 */
+/* 默认电流中断 20 kHz，速度 PI 每两拍执行一次。调用关系如下。
+ * 有感速度：目标 → 低速辅助或标定 → 扫频扰动 → 共享速度 PI → 电流环。
+ * 位置和无感复用 Moto_Speed_PI，不重复经过低速辅助与扫频。
+ * 用户目标 spd_target_rpm、外环给定 spd_ref 和加权给定 weighted_rpm 含义不同。
+ * 局部量后缀 _rpm 为机械转速，_rad 为机械角，_a 为 q 轴电流，_s 为秒。 */
 #include "Moto_Task.h"
 #include "Calib.h"
 #include "SMO.h"
@@ -9,264 +12,256 @@
 /* 反馈单位为机械 RPM。编码器方向在此统一，观测器转速沿用其自身坐标。 */
 static float Spd_Feedback(void)
 {
-    float n_fb = (M0_Param.cur_ang_src == CUR_ANG_SMO)
+    float feedback_rpm = (M0_Param.cur_ang_src == CUR_ANG_SMO)
                            ? SMO.n_rpm
                            : (g_enc.rpm * M0_Param.enc_dir);
 
     if (g_enc.fit_on && g_enc.fit_ready && g_enc.fit_dir == M0_Param.enc_dir &&
         M0_Param.Mode == Speed_Mode && M0_Param.cur_ang_src == CUR_ANG_ENC &&
         !M0_Param.cog_cal && !M0_Param.ang_on && M0_Param.calib_ok) {
-        n_fb -= g_enc.fit_delta;
+        feedback_rpm -= g_enc.fit_delta;
     }
-    if (M0_Param.Mode==Position_Mode && (M0_Param.servo.fit & 1u) &&
-        g_enc.fit_ready && g_enc.fit_dir==M0_Param.enc_dir) n_fb -= g_enc.fit_delta;
-    return n_fb;
+    if (M0_Param.Mode == Position_Mode && (M0_Param.servo.fit & POS_FIT_SPEED) &&
+        g_enc.fit_ready && g_enc.fit_dir==M0_Param.enc_dir) feedback_rpm -= g_enc.fit_delta;
+    return feedback_rpm;
 }
 
-/* 两自由度设定值滤波，时间常数取 Kp/Ki，旁路时同步历史量。 */
-static float Spd_WeightReference(float spd_ref, float kp, float ki, float Ts_spd)
+/* 比例设定权重 β。时间常数 Kp/Ki 的一阶滤波器与原给定按权重混合。
+ * β=1 直接跟随。积分增益近零或旁路时同步状态，以免恢复时沿用旧转速。
+ * 本函数不滤反馈，不改变负载扰动反馈通路。 */
+static float Spd_WeightReference(float reference_rpm, float kp_a_per_rpm, float ki_a_per_rpm_s, float dt_s)
 {
-    float spd_eff = spd_ref;
+    float weighted_rpm = reference_rpm;
     if ((M0_Param.Mode == Speed_Mode) && (M0_Param.cur_ang_src == CUR_ANG_ENC) &&
         (M0_Param.cog_cal == 0u) && (M0_Param.ang_on == 0u))
     {
         float beta = _myClamp(M0_Param.spd_beta, 0.0f, 1.0f);
-        if ((beta < 0.999f) && (ki > 1.0e-4f) && (kp > 1.0e-6f))
+        if ((beta < 0.999f) && (ki_a_per_rpm_s > 1.0e-4f) && (kp_a_per_rpm > 1.0e-6f))
         {
-            float ti    = kp / ki;
-            float alpha = Ts_spd / (ti + Ts_spd);
-            M0_Param.spd_ref_f += alpha * (spd_ref - M0_Param.spd_ref_f);
-            spd_eff = beta * spd_ref + (1.0f - beta) * M0_Param.spd_ref_f;
+            float integral_time_s    = kp_a_per_rpm / ki_a_per_rpm_s;
+            float alpha = dt_s / (integral_time_s + dt_s);
+            M0_Param.spd_ref_f += alpha * (reference_rpm - M0_Param.spd_ref_f);
+            weighted_rpm = beta * reference_rpm + (1.0f - beta) * M0_Param.spd_ref_f;
         }
         else
         {
-            M0_Param.spd_ref_f = spd_ref;
+            M0_Param.spd_ref_f = reference_rpm;
         }
     }
     else
     {
-        M0_Param.spd_ref_f = spd_ref;
+        M0_Param.spd_ref_f = reference_rpm;
     }
-    return spd_eff;
+    return weighted_rpm;
 }
 
-/* 纯速度回零且正在反向制动时减慢反算，防止积分器积累反向电流。 */
-static float Spd_Integrate(float err_rpm, float spd_ref, float n_fb,
-                           float kp, float ki, float iq_max, float Ts_spd)
+/* 先用旧积分估计饱和差，再把 Ki·周期·误差与反算修正加到积分中。
+ * 反算系数为每拍比例，无需再乘周期。仅纯速度回零且反向制动饱和时减弱反算。
+ * 返回的是更新积分后的 PI 输出，摩擦与标定补偿叠加后还会做最终限流。 */
+static float Spd_Integrate(float err_rpm, float reference_rpm, float feedback_rpm,
+                           float kp_a_per_rpm, float ki_a_per_rpm_s, float iq_limit_a, float dt_s)
 {
-    float iq_unsat = kp * err_rpm + M0_Param.spd_integ;
-    float iq_sat   = _myClamp(iq_unsat, -iq_max, iq_max);
-    float aw = 0.25f;
-    if ((iq_sat != iq_unsat) && (spd_ref == 0.0f) &&
+    float unlimited_a = kp_a_per_rpm * err_rpm + M0_Param.spd_integ;
+    float limited_a   = _myClamp(unlimited_a, -iq_limit_a, iq_limit_a);
+    float back_calc_gain = 0.25f;
+    if ((limited_a != unlimited_a) && (reference_rpm == 0.0f) &&
         (M0_Param.Mode == Speed_Mode) && (M0_Param.cur_ang_src == CUR_ANG_ENC) &&
         (M0_Param.cog_cal == 0u) && (M0_Param.ang_on == 0u) &&
-        (iq_sat * n_fb < 0.0f))
+        (limited_a * feedback_rpm < 0.0f))
     {
-        aw = SPD_ZERO_BRAKE_AW;
+        back_calc_gain = SPD_ZERO_BRAKE_AW;
     }
-    M0_Param.spd_integ += ki * Ts_spd * err_rpm + aw * (iq_sat - iq_unsat);
-    if (!(M0_Param.spd_integ == M0_Param.spd_integ)) { M0_Param.spd_integ = 0.0f; }
-    if (M0_Param.spd_integ >  iq_max) { M0_Param.spd_integ =  iq_max; }
-    if (M0_Param.spd_integ < -iq_max) { M0_Param.spd_integ = -iq_max; }
+    M0_Param.spd_integ += ki_a_per_rpm_s * dt_s * err_rpm + back_calc_gain * (limited_a - unlimited_a);
+    if (!isfinite(M0_Param.spd_integ)) return M0_Param.spd_integ;
+    if (M0_Param.spd_integ >  iq_limit_a) { M0_Param.spd_integ =  iq_limit_a; }
+    if (M0_Param.spd_integ < -iq_limit_a) { M0_Param.spd_integ = -iq_limit_a; }
 
-    float iq = kp * err_rpm + M0_Param.spd_integ;
-    if (!(iq == iq)) { iq = 0.0f; }          /* NaN 保护 */
-    return iq;
+    return kp_a_per_rpm * err_rpm + M0_Param.spd_integ;
 }
 
 /* 库仑摩擦补偿默认关闭，过零区不施加固定电流。 */
-static float Spd_Friction(float iq, float spd_ref)
+static float Spd_Friction(float iq_a, float reference_rpm)
 {
-    if ((SPD_FRIC_IQ > 0.0f) && (fabsf(spd_ref) > SPD_FRIC_MIN))
+    if ((SPD_FRIC_IQ > 0.0f) && (fabsf(reference_rpm) > SPD_FRIC_MIN))
     {
-        iq += (spd_ref > 0.0f) ? SPD_FRIC_IQ : -SPD_FRIC_IQ;
+        iq_a += (reference_rpm > 0.0f) ? SPD_FRIC_IQ : -SPD_FRIC_IQ;
     }
-    return iq;
+    return iq_a;
 }
 
 /* 仅齿槽标定期间生效。匀速扫表和位置保持使用不同的最小电流。 */
-static float Spd_CalibrationHold(float iq)
+static float Spd_CalibrationHold(float iq_a)
 {
     if ((M0_Param.cog_cal != 0u) && (M0_Param.cog_hold_iq > 0.0f))
     {
-        /* ⚠ 必须是【随误差衰减】的，不能用固定值 */
-        float hold;
+        /* 扫表需要维持运动，停在某一格时则应允许保持电流逐步回落。 */
+        float hold_a;
 
         if (M0_Param.cog_spin != 0u)
         {
-            /* 【匀速转模式】垫底必须是固定值！ */
-            hold = M0_Param.cog_hold_iq;
+            /* 仅沿当前给定方向保证最小电流，零速时不注入。 */
+            hold_a = M0_Param.cog_hold_iq;
             if (M0_Param.spd_ref > 0.0f)
             {
-                if (iq < hold) { iq = hold; }
+                if (iq_a < hold_a) { iq_a = hold_a; }
             }
             else if (M0_Param.spd_ref < 0.0f)
             {
-                if (iq > -hold) { iq = -hold; }
+                if (iq_a > -hold_a) { iq_a = -hold_a; }
             }
         }
         else
         {
-            /* 位置保持模式：随误差衰减（太近时会让开，避免正负来回撞） */
+            /* 误差小于 0.008 rad 时按比例减小保持电流，避免零点附近反复换向。 */
             float ratio = fabsf(M0_Param.ang_err) * (1.0f / 0.008f);
 
             if (ratio > 1.0f) { ratio = 1.0f; }
-            hold = M0_Param.cog_hold_iq * ratio;
+            hold_a = M0_Param.cog_hold_iq * ratio;
 
             if (M0_Param.ang_err > 0.0f)
             {
-                if (iq < hold) { iq = hold; }
+                if (iq_a < hold_a) { iq_a = hold_a; }
             }
             else if (M0_Param.ang_err < 0.0f)
             {
-                if (iq > -hold) { iq = -hold; }
+                if (iq_a > -hold_a) { iq_a = -hold_a; }
             }
         }
     }
-    return iq;
+    return iq_a;
 }
 
 /* 10 kHz 速度内环。先计算 PI，再叠加补偿，最后统一限流并进入电流环。 */
-void Moto_Speed_PI(float spd_ref)
+void Moto_Speed_PI(float reference_rpm)
 {
-    const float Ts_spd = M0_Param.Ts * (float)SPD_LOOP_DIV;
-    const float n_fb = Spd_Feedback();
-    float kp = M0_Param.spd_kp;
-    float ki = M0_Param.spd_ki;
-    float iq_max = M0_Param.spd_iq_max;      /* 有感：用全局设定（默认 ±1.2 A） */
+    const float dt_s = M0_Param.Ts * (float)SPD_LOOP_DIV;
+    const float feedback_rpm = Spd_Feedback();
+    float kp_a_per_rpm = M0_Param.spd_kp;
+    float ki_a_per_rpm_s = M0_Param.spd_ki;
+    float iq_limit_a = M0_Param.spd_iq_max;      /* 当前有效电流上限，包含用户设置 */
     if (M0_Param.cur_ang_src == CUR_ANG_SMO)
     {
         /* 无感闭环同比缩放，保持穿越频率落在 PLL 带宽 1/3 内 */
-        kp *= SL_SPD_GAIN_SCALE;
-        ki *= SL_SPD_GAIN_SCALE;
+        kp_a_per_rpm *= SL_SPD_GAIN_SCALE;
+        ki_a_per_rpm_s *= SL_SPD_GAIN_SCALE;
 
-        /* 无感下把速度环输出钳到 ±SL_SPD_IQ_MAX_A（小惯量电机，给多了会冲车） */
-        if (iq_max > SL_SPD_IQ_MAX_A) { iq_max = SL_SPD_IQ_MAX_A; }
+        /* 无感使用独立的较小上限，不能放宽用户原来设得更低的限制。 */
+        if (iq_limit_a > SL_SPD_IQ_MAX_A) { iq_limit_a = SL_SPD_IQ_MAX_A; }
     }
 
-    float spd_eff = Spd_WeightReference(spd_ref, kp, ki, Ts_spd);
-    float iq = Spd_Integrate(spd_eff - n_fb, spd_ref, n_fb, kp, ki, iq_max, Ts_spd);
-    iq = Spd_Friction(iq, spd_ref);
-    iq = Spd_CalibrationHold(iq);
-    if (iq >  iq_max) iq =  iq_max;
-    if (iq < -iq_max) iq = -iq_max;
+    if (!isfinite(reference_rpm) || !isfinite(feedback_rpm) || !isfinite(dt_s) || dt_s <= 0.0f ||
+        !isfinite(kp_a_per_rpm) || !isfinite(ki_a_per_rpm_s) || !isfinite(iq_limit_a) || iq_limit_a < 0.0f) {
+        Moto_StopInvalidFeedback();
+        return;
+    }
 
-    M0_Param.Iq_tgt  = iq;                /* 电流环目标（内环跟随）*/
-    M0_Param.spd_ref = spd_ref;
+    float weighted_rpm = Spd_WeightReference(reference_rpm, kp_a_per_rpm, ki_a_per_rpm_s, dt_s);
+    if (!isfinite(weighted_rpm)) {
+        Moto_StopInvalidFeedback();
+        return;
+    }
+    float iq_a = Spd_Integrate(weighted_rpm - feedback_rpm, reference_rpm, feedback_rpm,
+                               kp_a_per_rpm, ki_a_per_rpm_s, iq_limit_a, dt_s);
+    iq_a = Spd_Friction(iq_a, reference_rpm);
+    iq_a = Spd_CalibrationHold(iq_a);
+    if (!isfinite(iq_a)) {
+        Moto_StopInvalidFeedback();
+        return;
+    }
+    if (iq_a >  iq_limit_a) iq_a =  iq_limit_a;
+    if (iq_a < -iq_limit_a) iq_a = -iq_limit_a;
+
+    M0_Param.Iq_tgt  = iq_a;                /* 电流环目标（内环跟随）*/
+    M0_Param.spd_ref = reference_rpm;
     M0_Param.n_cmd_rpm = M0_Param.spd_target_rpm;   /* 上位机显示目标转速 */
 
     Moto_Current_Loop();                  /* 内环：电流环（含前馈/SVPWM）*/
 }
 
-/* 每个电流拍都检查撤销条件，不能等到速度环分频结束。 */
+/* 运行与启动前等待共用允许条件。每个电流拍都检查，避免切组后沿用扰动。 */
+static uint8_t Spd_SweepAllowed(void)
+{
+    return M0_Param.spd_en && M0_Param.Mode == Speed_Mode && M0_Param.State == moto_Start &&
+           M0_Param.cur_ang_src == CUR_ANG_ENC && M0_Param.spd_target_rpm == SWEEP_BASE_RPM &&
+           M0_Param.vofa_grp == VOFA_GRP_SPD && !M0_Param.cog_en && !M0_Param.ang_on &&
+           !M0_Param.cog_cal && M0_Param.calib_ok;
+}
+
 static void Spd_CheckSweep(void)
 {
-    if (M0_Param.sweep_tick || M0_Param.sweep_stable) {
-        if (!M0_Param.spd_en || M0_Param.Mode!=Speed_Mode || M0_Param.State!=moto_Start ||
-            M0_Param.cur_ang_src!=CUR_ANG_ENC || M0_Param.spd_target_rpm!=400.0f ||
-            M0_Param.vofa_grp!=VOFA_GRP_SPD || M0_Param.cog_en || M0_Param.ang_on ||
-            M0_Param.cog_cal || !M0_Param.calib_ok) {
-            M0_Param.sweep_tick=M0_Param.sweep_stable=0;
-        }
+    if ((M0_Param.sweep_tick || M0_Param.sweep_stable) && !Spd_SweepAllowed()) {
+        M0_Param.sweep_tick = M0_Param.sweep_stable = 0u;
     }
 }
 
-/* 齿槽扫表和低速角度辅助先生成角度参考，再叠加机械角误差反馈。 */
-static float Spd_AngleReference(float Ts_spd)
+/* 匀速齿槽标定和低速辅助共用角度斜坡。位置保持只用角差，不加速度前馈。
+ * 不启用时让角目标持续跟随实测值，下次切入不会继承上一段的角差。 */
+static float Spd_AngleReference(float dt_s)
 {
-    const float a_meas = Enc_MechRadDir(M0_Param.enc_dir);
-    float spd_ref = M0_Param.spd_target_rpm;
-    float ang_e   = 0.0f;
-    float at_abs  = M0_Param.spd_target_rpm;
-    if (at_abs < 0.0f) { at_abs = -at_abs; }
+    const float measured_rad = Enc_MechRadDir(M0_Param.enc_dir);
+    const float target_rpm = M0_Param.spd_target_rpm;
+    const float magnitude_rpm = fabsf(target_rpm);
+    const uint8_t calibrating = M0_Param.cog_cal;
+    const uint8_t assist = M0_Param.ang_en && magnitude_rpm < M0_Param.ang_rpm_th &&
+                           magnitude_rpm > ANG_LO_RPM;
+    float reference_rpm, limit_rpm, error_rad;
 
-    if ((M0_Param.cog_cal != 0u) && (M0_Param.cog_spin != 0u))
-    {
-        /* ---- 齿槽标定·【有感闭环位置斜坡跟踪】----
-         * 速度前馈 + 角度误差 P：让转子以严格恒定角速度扫过所有齿槽，
-         * 既避免极低速下静摩擦卡滞/粘滑，又使全部齿槽力矩如实反映在 Iq_tgt 中。 */
-        M0_Param.ang_tgt += (M0_Param.spd_target_rpm / 60.0f) * _2PI * Ts_spd;
-        M0_Param.ang_tgt  = foc_wrap_2pi(M0_Param.ang_tgt);
-
-        ang_e = M0_Param.ang_tgt - a_meas;
-        ang_e = foc_wrap_pi(ang_e);
-
-        spd_ref = M0_Param.spd_target_rpm + M0_Param.ang_kp * ang_e;
-        if (spd_ref >  M0_Param.ang_spd_max) { spd_ref =  M0_Param.ang_spd_max; }
-        if (spd_ref < -M0_Param.ang_spd_max) { spd_ref = -M0_Param.ang_spd_max; }
-
-        M0_Param.ang_on = 1u;
+    if (!calibrating && !assist) {
+        M0_Param.ang_tgt = measured_rad;
+        M0_Param.ang_on = 0u;
+        M0_Param.ang_err = 0.0f;
+        return target_rpm;
     }
-    else if (M0_Param.cog_cal != 0u)
-    {
-        /* 齿槽标定·位置保持：把转子钉在 ang_tgt 上（纯 P）---- */
-        ang_e = M0_Param.ang_tgt - a_meas;
-        ang_e = foc_wrap_pi(ang_e);
-
-        /* 标定期间用【专用小限速】COG_HOLD_SPD_MAX（6 rpm）。 */
-        {
-            const float smax = (M0_Param.cog_cal != 0u) ? COG_HOLD_SPD_MAX
-                                                        : M0_Param.ang_spd_max;
-            spd_ref = M0_Param.ang_kp * ang_e;
-            if (spd_ref >  smax) { spd_ref =  smax; }
-            if (spd_ref < -smax) { spd_ref = -smax; }
-        }
-
-        M0_Param.ang_on = 1u;
-    }
-    else if ((M0_Param.ang_en != 0u) && (at_abs < M0_Param.ang_rpm_th) && (at_abs > ANG_LO_RPM))
-    {
-        /* 低速角度环：目标角按目标转速爬 + 绝对角误差 P ---- */
-        M0_Param.ang_tgt += (M0_Param.spd_target_rpm / 60.0f) * _2PI * Ts_spd;
+    if (calibrating && !M0_Param.cog_spin) {
+        reference_rpm = 0.0f;
+        limit_rpm = COG_HOLD_SPD_MAX;
+    } else {
+        M0_Param.ang_tgt += (target_rpm / 60.0f) * _2PI * dt_s;
         M0_Param.ang_tgt = foc_wrap_2pi(M0_Param.ang_tgt);
-
-        ang_e = M0_Param.ang_tgt - a_meas;
-        ang_e = foc_wrap_pi(ang_e);
-
-        spd_ref = M0_Param.spd_target_rpm + M0_Param.ang_kp * ang_e;
-        if (spd_ref >  M0_Param.ang_spd_max) { spd_ref =  M0_Param.ang_spd_max; }
-        if (spd_ref < -M0_Param.ang_spd_max) { spd_ref = -M0_Param.ang_spd_max; }
-
-        M0_Param.ang_on = 1u;
+        reference_rpm = target_rpm;
+        limit_rpm = M0_Param.ang_spd_max;
     }
-    else
-    {
-        /* 非角度环区：目标角跟随实测角（切入无冲击）*/
-        M0_Param.ang_tgt = a_meas;
-        M0_Param.ang_on  = 0u;
-    }
-
-    M0_Param.ang_err = ang_e;
-    return spd_ref;
+    error_rad = foc_wrap_pi(M0_Param.ang_tgt - measured_rad);
+    M0_Param.ang_on = 1u;
+    M0_Param.ang_err = error_rad;
+    reference_rpm += M0_Param.ang_kp * error_rad;
+    return _myClamp(reference_rpm, -limit_rpm, limit_rpm);
 }
 
-/* 14 档定频注入。每档 2 秒，激励段只取完整周期，余下时间保持基速。
- * 撤销试验只撤掉扰动，不能代替停机。 */
-static float Spd_SweepReference(float spd_ref)
+/* 频点由低到高，单位 Hz。每档 2 s，其中前 1.8 s 只取完整周期，
+ * 剩余时间保持基速。使用速度拍的整数相位，避免累计浮点相位误差。
+ * 停止扫频仅撤销正弦扰动，不会自动把目标从 400 RPM 降到零。 */
+static float Spd_SweepReference(float reference_rpm)
 {
-    if(M0_Param.sweep_tick){
-        static const uint8_t freq[]={10,20,30,40,50,60,66,70,74,80,90,100,120,140};
-        uint32_t tick=M0_Param.sweep_tick-1u, bin=tick/20000u, local=tick%20000u;
-        M0_Param.sweep_stable=0;
-        if(bin>=sizeof(freq) || spd_ref!=400.0f || M0_Param.ang_on ||
-           !(fabsf(g_enc.rpm*M0_Param.enc_dir-400.0f)<80.0f) ||
-           fabsf(M0_Param.Iq_tgt)>=.95f*M0_Param.spd_iq_max){
-            M0_Param.sweep_tick=0;
-        }else{
-            /* 向下取整周期数，避免档间发生正弦截断跳变。 */
-            uint32_t phase=local*freq[bin];
-            uint32_t cycles=(18000u*freq[bin])/10000u;
-            if(phase<cycles*10000u)
-                spd_ref+=20.0f*sinf((float)(phase%10000u)*(_2PI/10000.0f));
-            M0_Param.sweep_tick=(tick+1u>=sizeof(freq)*20000u)?0u:tick+2u;
+    static const uint8_t frequency_hz[] = {10,20,30,40,50,60,66,70,74,80,90,100,120,140};
+    const uint32_t tone_count = sizeof(frequency_hz) / sizeof(frequency_hz[0]);
+    const float speed_error_rpm = g_enc.rpm * M0_Param.enc_dir - SWEEP_BASE_RPM;
+    if (M0_Param.sweep_tick) {
+        const uint32_t tick = M0_Param.sweep_tick - 1u;
+        const uint32_t tone = tick / SWEEP_SLOT_TICKS;
+        const uint32_t slot_tick = tick % SWEEP_SLOT_TICKS;
+        uint32_t phase, cycles;
+        M0_Param.sweep_stable = 0u;
+        /* 先校验频点再访问表。失速、接近限流或切入角度辅助均取消试验。 */
+        if (tone >= tone_count || reference_rpm != SWEEP_BASE_RPM || M0_Param.ang_on ||
+            !(fabsf(speed_error_rpm) < 80.0f) ||
+            !(fabsf(M0_Param.Iq_tgt) < 0.95f * M0_Param.spd_iq_max)) {
+            M0_Param.sweep_tick = 0u;
+            return reference_rpm;
         }
-    }else if(M0_Param.State==moto_Start && M0_Param.Mode==Speed_Mode &&
-             M0_Param.cur_ang_src==CUR_ANG_ENC && M0_Param.spd_target_rpm==400.0f &&
-             M0_Param.vofa_grp==VOFA_GRP_SPD && !M0_Param.cog_en && !M0_Param.cog_cal &&
-             !M0_Param.ang_on && M0_Param.calib_ok && fabsf(g_enc.rpm*M0_Param.enc_dir-400)<30.0f){
-        if(M0_Param.sweep_stable<5000u)++M0_Param.sweep_stable;
-    }else M0_Param.sweep_stable=0;
-    return spd_ref;
+        phase = slot_tick * frequency_hz[tone];
+        cycles = SWEEP_ACTIVE_TICKS * frequency_hz[tone] / MOTO_SPEED_HZ;
+        if (phase < cycles * MOTO_SPEED_HZ) {
+            reference_rpm += SWEEP_AMPLITUDE_RPM *
+                sinf((float)(phase % MOTO_SPEED_HZ) * (_2PI / (float)MOTO_SPEED_HZ));
+        }
+        M0_Param.sweep_tick = (tick + 1u >= tone_count * SWEEP_SLOT_TICKS) ? 0u : tick + 2u;
+    } else if (Spd_SweepAllowed() && fabsf(speed_error_rpm) < 30.0f) {
+        if (M0_Param.sweep_stable < SWEEP_STABLE_TICKS) ++M0_Param.sweep_stable;
+    } else {
+        M0_Param.sweep_stable = 0u;
+    }
+    return reference_rpm;
 }
 
 void Moto_Speed_Loop(void)
@@ -280,7 +275,7 @@ void Moto_Speed_Loop(void)
     }
     g_spd_div = 0u;
 
-    const float Ts_spd = M0_Param.Ts * (float)SPD_LOOP_DIV;   /* 外环周期 100µs */
+    const float dt_s = M0_Param.Ts * (float)SPD_LOOP_DIV;   /* 外环周期 100µs */
 
     /* 力矩子模式（命令 0x32）：速度 PI 不参与，Iq 目标直接由 0x21 给 ---- */
     if (M0_Param.spd_en == 0u)
@@ -289,6 +284,6 @@ void Moto_Speed_Loop(void)
         return;
     }
 
-    float spd_ref = Spd_AngleReference(Ts_spd);
-    Moto_Speed_PI(Spd_SweepReference(spd_ref));
+    float reference_rpm = Spd_AngleReference(dt_s);
+    Moto_Speed_PI(Spd_SweepReference(reference_rpm));
 }

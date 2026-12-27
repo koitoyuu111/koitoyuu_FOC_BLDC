@@ -35,7 +35,7 @@ static void Vofa_Stop(uint8_t reason)
 {
     g_stop_reason = reason;
     Vofa_AbortBgTasks();
-    M0_Param.servo.pending=0;
+    M0_Param.servo.pending = POS_REQ_NONE;
     M0_Param.if_target_rpm = 0.0f;
     M0_Param.ol_w = 0.0f;
     M0_Param.Id_tgt = M0_Param.Iq_tgt = 0.0f;
@@ -163,9 +163,9 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
     if (cmd_id == 0xa0u) {
         /* 仅显式触发一次，保持模式、使能状态和基础转速不变。 */
         if(v==0.0f){M0_Param.sweep_tick=0; M0_Param.sweep_stable=0;return;}
-        if(v==23089.0f && !M0_Param.sweep_tick && M0_Param.sweep_stable>=5000u &&
+        if(v==23089.0f && !M0_Param.sweep_tick && M0_Param.sweep_stable >= SWEEP_STABLE_TICKS &&
            M0_Param.State==moto_Start && M0_Param.Mode==Speed_Mode && M0_Param.spd_en &&
-           M0_Param.spd_target_rpm==400.0f && M0_Param.vofa_grp==VOFA_GRP_SPD &&
+           M0_Param.spd_target_rpm == SWEEP_BASE_RPM && M0_Param.vofa_grp==VOFA_GRP_SPD &&
            !Vofa_ProtoStopPending() && Enc_IsHealthy() && !M0_Param.cog_en &&
            M0_Param.cur_ang_src==CUR_ANG_ENC && !M0_Param.cog_cal && !M0_Param.ang_on){
             M0_Param.sweep_tick=1;
@@ -564,7 +564,7 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
                 if (!Vofa_ProtoStopPending() && !M0_Param.servo.auto_run) {
                     M0_Param.pos_tgt = v;
                     M0_Param.servo.request = v;
-                    M0_Param.servo.pending = 1;
+                    M0_Param.servo.pending = POS_REQ_SINGLE_RAD;
                 }
                 __set_PRIMASK(mask);
             }

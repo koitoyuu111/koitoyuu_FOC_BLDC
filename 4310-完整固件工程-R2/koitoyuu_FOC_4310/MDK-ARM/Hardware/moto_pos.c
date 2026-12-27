@@ -1,243 +1,253 @@
-/* 有感位置外环，每 1 ms 更新一次。规划和多圈反馈用度，速度用 RPM。
- * 每次使能重新建立第零圈，只有旧版 0x57 允许停机预装单圈目标。 */
+/* 有感位置环。控制路径：反馈解圈 → 取目标 → 更新轨迹 → 生成速度 → 保护。
+ * 电角度由电流环独立选择。组 11 连续角用度，组 4 兼容旧协议用弧度。
+ * 仅控制中断修改本文件私有状态，主循环经 servo.pending 邮箱提交目标。 */
 #include "Moto_Task.h"
 #include "vofa.h"
-#include <math.h>
+#include "moto_trajectory.h"
 
-#if (POS_LOOP_DIV % SPD_LOOP_DIV) != 0
-#error "位置环分频必须为速度环分频的整数倍"
-#endif
-#define POS_DIV_OF_SPD (POS_LOOP_DIV / SPD_LOOP_DIV)
-#define RAD_DEG (360.0f / _2PI)
-#define POS_DT  ((float)POS_LOOP_DIV / Cur_Loop_Fre)
-#define DEG_STEP (6.0f * POS_DT)
-#define SMOOTH 32u
-#define P M0_Param
-#define Q M0_Param.servo
+#define POS_DEG_PER_RAD      (360.0f / _2PI)
+#define POS_FOLLOW_DEG       25.0f
+#define POS_STALL_DEG        2.0f
+#define POS_STALL_IQ_RATIO   0.8f
+#define POS_STILL_RPM        2.0f
+#define POS_ARRIVAL_DEG      0.2f
+#define POS_RETURN_LEGS      6u
 
-static uint8_t s_pos_div;
-static float s_pos_v;
-/* path 是未平滑的梯形轨迹，ref 是送入位置 P 的轨迹。
- * 两个余量分别补回浮点累加丢失的小量，不能在换向时清零。 */
+static MotoTrajectory s_trajectory;
+static uint8_t s_position_divider;
 static struct {
-    int32_t turns;
-    float path_err, ref_err, previous, path, smooth_v, delay[SMOOTH], home, span;
-    uint16_t settled, follow, stall, late, dwell;
-    uint8_t index, filled, tail, started, legs;
-} plan;
+    int32_t turns;            /* 使能时为第零圈，按相邻角的跨零方向有符号累加 */
+    float previous_rad;
+    float home_deg;           /* 往返开始前的目标，不随实际跟随误差漂移 */
+    float offset_deg;
+    uint16_t settled_ticks;   /* 误差、转速同时合格的连续位置拍数 */
+    uint16_t follow_ticks;
+    uint16_t stall_ticks;
+    uint16_t timeout_ticks;   /* 只在轨迹结束但反馈尚未到位时累计 */
+    uint16_t dwell_ticks;     /* 到位后的端点停留时间 */
+    uint8_t started;
+    uint8_t legs_left;
+} s_position;
 
+/* 停机撤销未执行请求和往返。保留末次故障码及角度供上位机排查。 */
 void Moto_Position_Reset(void)
 {
-    s_pos_div = 0;
-    s_pos_v = 0;
-    plan.started = 0;
-    Q.pending = Q.auto_run = 0;
-    Q.velocity = Q.accel = 0;
-    if (Q.phase < 11) Q.phase = 0;
+    MotoServoState *servo = &M0_Param.servo;
+    s_position_divider = 0u;
+    s_position.started = 0u;
+    Trajectory_Reset(&s_trajectory, 0.0f);
+    servo->pending = POS_REQ_NONE;
+    servo->auto_run = 0u;
+    servo->velocity = servo->accel = 0.0f;
+    if (servo->phase < POS_FAULT_FOLLOW) servo->phase = POS_IDLE;
 }
 
 static void Pos_StopFault(uint8_t reason)
 {
-    Q.phase = reason;
+    M0_Param.servo.phase = reason;
     g_stop_reason = reason;
     Moto_Set_State(moto_Stop);
 }
 
-/* 32 拍速度滑动平均，按增量更新。滤波窗口排空后才允许判定到位。 */
-static float Pos_SmoothVelocity(float v)
+/* 使能首拍以测量角为轨迹起点。0x57 可以停机预装，不在此清邮箱。 */
+static void Pos_Begin(float angle_rad)
 {
-    if (Q.s_curve) {
-        /* 按窗口首尾差更新，零输入连续达到窗口长度后清除舍入残差。 */
-        float outgoing = plan.filled == SMOOTH ? plan.delay[plan.index] : 0;
-        if (plan.filled < SMOOTH) ++plan.filled;
-        plan.delay[plan.index] = v;
-        plan.index = (plan.index+1u) % SMOOTH;
-        plan.smooth_v += (v-outgoing) / (float)SMOOTH;
-        plan.tail = v != 0 ? SMOOTH : (plan.tail ? plan.tail-1u : 0u);
-        if (!plan.tail) plan.smooth_v = 0;
-        v = plan.smooth_v;
-    }
-    return v;
+    MotoServoState *servo = &M0_Param.servo;
+    s_position.started = 1u;
+    s_position.previous_rad = angle_rad;
+    s_position.turns = 0;
+    s_position.legs_left = 0u;
+    s_position.settled_ticks = s_position.timeout_ticks = s_position.dwell_ticks = 0u;
+    s_position.stall_ticks = s_position.follow_ticks = 0u;
+    Trajectory_Reset(&s_trajectory, angle_rad * POS_DEG_PER_RAD);
+    servo->velocity = servo->accel = 0.0f;
+    servo->goal = servo->ref = s_trajectory.ref_deg;
+    servo->phase = POS_SETTLING;
 }
 
-/* 由剩余距离计算离散制动步数。目标越过当前位置时，优先遵守加速度约束。 */
-static uint8_t Pos_PlanStep(void)
+/* 改目标保留当前速度、滤波队列和跟随保护计时，连续发令不能延后故障。 */
+static void Pos_SetGoal(float goal_deg)
 {
-    float dv = P.pos_acc * POS_DT;
-    float d = (Q.goal - plan.path) - plan.path_err;
-    float distance = fabsf(d) / DEG_STEP;
-    unsigned n = (unsigned)(sqrtf(0.25f + 2.0f * distance / dv) + 0.5f);
-    float vmax = (n ? distance/(float)n + 0.5f*(float)(n-1u)*dv : 0);
-    if (vmax > P.pos_vmax) vmax = P.pos_vmax;
-    float v = _myClamp(d < 0 ? -vmax : vmax, s_pos_v-dv, s_pos_v+dv);
-    float old = Q.velocity;
-    if (fabsf(d - v*DEG_STEP) < 0.00001f && fabsf(v) <= dv+0.0001f)
-    {
-        plan.path = Q.goal;
-        plan.path_err = 0;
-    } else {
-        float dx = v*DEG_STEP + plan.path_err;
-        float next = plan.path + dx;
-        plan.path_err = dx-(next-plan.path);
-        plan.path = next;
-    }
-    s_pos_v = v;
-    v = Pos_SmoothVelocity(v);
-    Q.velocity = v;
-    Q.accel = (v-old)/POS_DT;
-    float dx = v*DEG_STEP + plan.ref_err;
-    float next = Q.ref + dx;
-    plan.ref_err = dx-(next-Q.ref);
-    Q.ref = next;
-    if (!plan.tail && s_pos_v == 0 && plan.path == Q.goal) {
-        plan.ref_err = 0;
-        Q.ref = Q.goal;
-        return 1;
-    }
-    return 0;
+    M0_Param.servo.goal = goal_deg;
+    s_position.settled_ticks = s_position.dwell_ticks = 0u;
+    M0_Param.servo.phase = POS_ACCEL;
 }
 
-/* 锚定本次使能的起点，清除上一轮的到位计数、往返段和滤波历史。 */
-static void Pos_Begin(float angle)
+static void Pos_StartReturnTest(float offset_deg)
 {
-    plan.started = 1;
-    plan.ref_err = plan.path_err = 0;
-    plan.previous = angle;
-    plan.turns = 0;
-    plan.index = plan.filled = plan.tail = plan.legs = 0;
-    plan.settled = plan.late = plan.stall = plan.follow = plan.dwell = 0;
-    plan.smooth_v = s_pos_v = Q.velocity = Q.accel = 0;
-    Q.goal = Q.ref = plan.path = angle * RAD_DEG;
-    Q.phase = 4;
+    M0_Param.servo.auto_run = 1u;
+    s_position.home_deg = M0_Param.servo.goal;
+    s_position.offset_deg = offset_deg;
+    s_position.legs_left = POS_RETURN_LEGS;
+    Pos_SetGoal(s_position.home_deg + offset_deg);
 }
 
-static void Pos_SetGoal(float goal)
-{
-    Q.goal = goal;
-    plan.settled = plan.dwell = 0;
-    Q.phase = 1;
-}
-
-/* 仅组 11 已到位时接受往返请求。六段交替目标，共三次往返。 */
-static void Pos_StartReturnTest(float offset)
-{
-    Q.auto_run = 1;
-    plan.home = Q.goal;
-    plan.span = offset;
-    plan.legs = 6;
-    Pos_SetGoal(plan.home + offset);
-}
-
-/* 每端到位后保持 500 ms，最后一段结束后继续保持原点。 */
+/* 三次往返共六段，奇数余段返回原目标。最后一次到位后保持原目标。 */
 static void Pos_AdvanceReturnTest(void)
 {
-    if (Q.auto_run && ++plan.dwell >= 500u) {
-        if (--plan.legs == 0) Q.auto_run = 0;
-        else Pos_SetGoal(plan.home + ((plan.legs & 1u) ? 0 : plan.span));
+    if (!M0_Param.servo.auto_run) return;
+    if (!s_position.legs_left) {
+        Pos_StopFault(POS_FAULT_RANGE);
+        return;
     }
+    if (++s_position.dwell_ticks < POS_TICKS_MS(500u)) return;
+    if (--s_position.legs_left == 0u) {
+        M0_Param.servo.auto_run = 0u;
+        return;
+    }
+    Pos_SetGoal(s_position.home_deg +
+                ((s_position.legs_left & 1u) ? 0.0f : s_position.offset_deg));
 }
 
-/* 先按配置修正机械角和转速，再按跨零方向累计整圈。原始换相角保持独立。 */
-static uint8_t Pos_ReadFeedback(float *speed)
+/* 相邻两次采样位移必须小于半圈。先检查拟合表与方向，再送机械角低通，
+ * 避免无效表污染下一拍历史。补偿不改变原始编码器计数和换相角。 */
+static uint8_t Pos_ReadFeedback(float *speed_rpm)
 {
-    float a = Enc_MechFiltered(POS_DT, P.enc_dir, (Q.fit & 2u) ? g_enc.fit_error : 0);
-    float rpm = g_enc.rpm * P.enc_dir;
-    if (Q.fit && (!g_enc.fit_ready || g_enc.fit_dir != P.enc_dir)) {
-        Pos_StopFault(14); return 0;
-    }
-    if (Q.fit & 1u) rpm -= g_enc.fit_delta;
-    if (!plan.started) Pos_Begin(a);
-    float diff = a-plan.previous;
-    if (diff > _PI) --plan.turns;
-    if (diff < -_PI) ++plan.turns;
-    plan.previous = a;
-    Q.meas = (float)plan.turns*360.0f + a*RAD_DEG;
-    if (fabsf(Q.meas) > POS_LIMIT_DEG + 30) { Pos_StopFault(14); return 0; }
-    if (Q.auto_run && P.vofa_grp != VOFA_GRP_SERVO) { Pos_StopFault(14); return 0; }
-    *speed = rpm;
-    return 1;
+    MotoServoState *servo = &M0_Param.servo;
+    const uint8_t fit = servo->fit;
+    float angle_rad, diff_rad;
+    if (fit && (!g_enc.fit_ready || g_enc.fit_dir != M0_Param.enc_dir)) return 0u;
+    angle_rad = Enc_MechFiltered(MOTO_POSITION_DT_S, M0_Param.enc_dir,
+                                 (fit & POS_FIT_ANGLE) ? g_enc.fit_error : 0.0f);
+    *speed_rpm = g_enc.rpm * M0_Param.enc_dir;
+    if (fit & POS_FIT_SPEED) *speed_rpm -= g_enc.fit_delta;
+    if (!isfinite(angle_rad) || !isfinite(*speed_rpm)) return 0u;
+    if (!s_position.started) Pos_Begin(angle_rad);
+    diff_rad = angle_rad - s_position.previous_rad;
+    if (diff_rad > _PI) --s_position.turns;
+    if (diff_rad < -_PI) ++s_position.turns;
+    s_position.previous_rad = angle_rad;
+    servo->meas = (float)s_position.turns * 360.0f + angle_rad * POS_DEG_PER_RAD;
+    if (fabsf(servo->meas) > POS_LIMIT_DEG + 30.0f) return 0u;
+    return !servo->auto_run || M0_Param.vofa_grp == VOFA_GRP_SERVO;
 }
 
-/* 消费主循环提交的单条指令。单圈按最近等效位置，相对值基于上一个目标。 */
+/* 只消费一条完整请求。单圈以轨迹为起点走最近路径，相对值基于前次目标。
+ * 运行条件可能在收包后变化，因此消费时重新验证目标与往返许可。 */
 static uint8_t Pos_ConsumeRequest(void)
 {
-    uint8_t request = Q.pending;
-    if (request) {
-        float value = Q.request;
-        Q.pending = 0;
-        Q.auto_run = 0;
-        if (request == 1) {
-            Pos_SetGoal(Q.ref + foc_wrap_pi(value - foc_wrap_2pi(Q.ref/RAD_DEG))*RAD_DEG);
-        } else if (request == 2) Pos_SetGoal(value);
-        else if (request == 3) Pos_SetGoal(Q.goal+value);
-        else if (request == 4 && Q.phase == 5 && P.vofa_grp == VOFA_GRP_SERVO) {
-            Pos_StartReturnTest(value);
-        }
-        if (fabsf(Q.goal) > POS_LIMIT_DEG) { Pos_StopFault(14); return 0; }
+    MotoServoState *servo = &M0_Param.servo;
+    uint8_t request = servo->pending;
+    float value;
+    if (request == POS_REQ_NONE) return 1u;
+    value = servo->request;
+    servo->pending = POS_REQ_NONE;
+    if (!isfinite(value) || servo->auto_run) return 0u;
+    switch (request) {
+    case POS_REQ_SINGLE_RAD:
+        Pos_SetGoal(servo->ref + foc_wrap_pi(value -
+                    foc_wrap_2pi(servo->ref / POS_DEG_PER_RAD)) * POS_DEG_PER_RAD);
+        break;
+    case POS_REQ_ABS_DEG:
+        Pos_SetGoal(value);
+        break;
+    case POS_REQ_REL_DEG:
+        Pos_SetGoal(servo->goal + value);
+        break;
+    case POS_REQ_RETURN_DEG:
+        if (servo->phase != POS_ARRIVED || M0_Param.vofa_grp != VOFA_GRP_SERVO ||
+            fabsf(value) < 1.0f || fabsf(value) > 90.0f) return 0u;
+        Pos_StartReturnTest(value);
+        break;
+    default:
+        return 0u;
     }
-    return 1;
+    return fabsf(servo->goal) <= POS_LIMIT_DEG;
 }
 
-/* 保留组 4 的单圈弧度字段。反馈项按 RPM/rad 计算，前馈直接使用轨迹速度。 */
+/* 反馈项只乘轨迹误差，不能直接用终点误差，否则会绕过斜坡。
+ * ff 无量纲，乘规划速度得到 RPM，最后对两项之和限速。 */
 static void Pos_SpeedReference(void)
 {
-    P.pos_ref = foc_wrap_2pi(Q.ref/RAD_DEG);
-    P.pos_tgt = foc_wrap_2pi(Q.goal/RAD_DEG);
-    P.pos_err = (Q.ref-Q.meas)/RAD_DEG;
-    P.ang_tgt = P.pos_ref;
-    P.ang_on = 1;
-    P.spd_ref = _myClamp(P.pos_kp*P.pos_err + Q.ff*Q.velocity, -P.pos_vmax, P.pos_vmax);
+    const MotoServoState *servo = &M0_Param.servo;
+    M0_Param.pos_ref = foc_wrap_2pi(servo->ref / POS_DEG_PER_RAD);
+    M0_Param.pos_tgt = foc_wrap_2pi(servo->goal / POS_DEG_PER_RAD);
+    M0_Param.pos_err = (servo->ref - servo->meas) / POS_DEG_PER_RAD;
+    M0_Param.ang_tgt = M0_Param.pos_ref;
+    M0_Param.ang_on = 1u;
+    M0_Param.spd_ref = _myClamp(M0_Param.pos_kp * M0_Param.pos_err +
+                                servo->ff * servo->velocity,
+                                -M0_Param.pos_vmax, M0_Param.pos_vmax);
 }
 
-/* 跟随保护比较当前轨迹与反馈。只有轨迹结束才开始计定位超时。 */
-static void Pos_CheckTracking(uint8_t done, float rpm)
+/* 跟随超限优先于堵转。堵转要求同时存在位置误差、低转速和高电流请求。
+ * 其判据使用外环 Iq 目标，不是经过阻尼、齿槽补偿后的实测电流。 */
+static void Pos_CheckTracking(uint8_t done, float speed_rpm)
 {
-    float err = fabsf(Q.ref-Q.meas);
-    plan.follow = err>25 ? plan.follow+1u : 0;
-    plan.stall = (err>2 && fabsf(rpm)<2 && fabsf(P.Iq_tgt)>=0.8f*P.spd_iq_max)
-                 ? plan.stall+1u : 0;
-    if (plan.follow >= 200u) { Pos_StopFault(11); return; }
-    if (plan.stall >= 300u) { Pos_StopFault(12); return; }
+    MotoServoState *servo = &M0_Param.servo;
+    const float error_deg = fabsf(servo->ref - servo->meas);
+    const uint8_t stalled = error_deg > POS_STALL_DEG && fabsf(speed_rpm) < POS_STILL_RPM &&
+        fabsf(M0_Param.Iq_tgt) >= POS_STALL_IQ_RATIO * M0_Param.spd_iq_max;
+    s_position.follow_ticks = error_deg > POS_FOLLOW_DEG ? s_position.follow_ticks + 1u : 0u;
+    s_position.stall_ticks = stalled ? s_position.stall_ticks + 1u : 0u;
+    if (s_position.follow_ticks >= POS_TICKS_MS(200u)) {
+        Pos_StopFault(POS_FAULT_FOLLOW);
+        return;
+    }
+    if (s_position.stall_ticks >= POS_TICKS_MS(300u)) {
+        Pos_StopFault(POS_FAULT_STALL);
+        return;
+    }
     if (!done) {
-        Q.phase = fabsf(Q.accel)<0.1f ? 2 : (Q.velocity*Q.accel>0 ? 1 : 3);
-        plan.settled = plan.late = plan.dwell = 0;
+        if (fabsf(servo->accel) < 0.1f) servo->phase = POS_CRUISE;
+        else servo->phase = servo->velocity * servo->accel > 0 ? POS_ACCEL : POS_DECEL;
+        s_position.settled_ticks = s_position.timeout_ticks = s_position.dwell_ticks = 0u;
         return;
     }
-    if (err<=0.2f && fabsf(rpm)<=2) {
-        if (plan.settled<50) ++plan.settled;
-    } else plan.settled = 0;
-    if (plan.settled<50) {
-        Q.phase = 4;
-        plan.dwell = 0;
-        if (++plan.late >= 2000u) Pos_StopFault(13);
+
+    /* 轨迹完成后要求连续 50 ms 合格。中途离开误差带时重新确认。 */
+    if (error_deg <= POS_ARRIVAL_DEG && fabsf(speed_rpm) <= POS_STILL_RPM) {
+        if (s_position.settled_ticks < POS_TICKS_MS(50u)) ++s_position.settled_ticks;
+    } else {
+        s_position.settled_ticks = 0u;
+    }
+    if (s_position.settled_ticks < POS_TICKS_MS(50u)) {
+        servo->phase = POS_SETTLING;
+        s_position.dwell_ticks = 0u;
+        if (++s_position.timeout_ticks >= POS_TICKS_MS(2000u)) Pos_StopFault(POS_FAULT_TIMEOUT);
         return;
     }
-    plan.late = 0;
-    Q.phase = 5;
+    s_position.timeout_ticks = 0u;
+    servo->phase = POS_ARRIVED;
     Pos_AdvanceReturnTest();
 }
 
 static void Pos_Step(void)
 {
-    float rpm;
-    if (!Pos_ReadFeedback(&rpm) || !Pos_ConsumeRequest()) return;
-    uint8_t done = Pos_PlanStep();
-    if (fabsf(Q.ref)>POS_LIMIT_DEG+0.01f) { Pos_StopFault(14); return; }
+    MotoServoState *servo = &M0_Param.servo;
+    float speed_rpm;
+    enum TrajectoryResult result;
+    if (!Pos_ReadFeedback(&speed_rpm) || !Pos_ConsumeRequest() ||
+        !(fabsf(servo->goal) <= POS_LIMIT_DEG) || !isfinite(M0_Param.pos_kp) ||
+        !(servo->ff >= 0.0f && servo->ff <= 1.0f)) {
+        Pos_StopFault(POS_FAULT_RANGE);
+        return;
+    }
+    result = Trajectory_Step(&s_trajectory, servo->goal, M0_Param.pos_vmax,
+                             M0_Param.pos_acc, MOTO_POSITION_DT_S, servo->s_curve);
+    if (result == TRAJ_INVALID || fabsf(s_trajectory.ref_deg) > POS_LIMIT_DEG + 0.01f) {
+        Pos_StopFault(POS_FAULT_RANGE);
+        return;
+    }
+    servo->velocity = s_trajectory.velocity_rpm;
+    servo->accel = s_trajectory.accel_rpm_s;
+    servo->ref = s_trajectory.ref_deg;
     Pos_SpeedReference();
-    Pos_CheckTracking(done, rpm);
+    Pos_CheckTracking(result == TRAJ_DONE, speed_rpm);
 }
 
-/* 每两拍进入速度环，每十个速度拍进入位置环。异常停机后不再执行本拍 PI。 */
+/* 默认每两拍进入速度环，每十个速度拍进入位置环。停机后跳过余下的 PI。 */
 void Moto_Position_Loop(void)
 {
-    if (++g_spd_div < SPD_LOOP_DIV) { Moto_Current_Loop(); return; }
-    g_spd_div = 0;
-    if (++s_pos_div >= POS_DIV_OF_SPD) {
-        s_pos_div = 0;
-        Pos_Step();
-        if (P.State != moto_Start) return;
+    if (++g_spd_div < SPD_LOOP_DIV) {
+        Moto_Current_Loop();
+        return;
     }
-    Moto_Speed_PI(P.spd_ref);
+    g_spd_div = 0u;
+    if (++s_position_divider >= MOTO_POS_SPEED_DIV) {
+        s_position_divider = 0u;
+        Pos_Step();
+        if (M0_Param.State != moto_Start) return;
+    }
+    Moto_Speed_PI(M0_Param.spd_ref);
 }
-#undef Q
-#undef P

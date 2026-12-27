@@ -1,106 +1,16 @@
 #ifndef __MOTO_H_
 #define __MOTO_H_
 
-/* 板卡：1 = Board3 相线采样（INA240A1 20×，内部 OPAMP 不启动）
- * 0 = 旧板 Board2 低边采样（需 CubeMX 恢复 OPAMP1/2/3 + opamp.c/h） */
-#define HW_BOARD3_INLINE_SENSE  (1)
-
-/**** 头文件 ****/
-#include "main.h"
-#include "tim.h"
-#include "adc.h"
-#if !HW_BOARD3_INLINE_SENSE
-#include "opamp.h"
+/* 依赖顺序：板级访问、调度常量、无外设数学函数、编码器接口。
+ * 移植时可定义 MOTO_BOARD_HEADER 为新板头文件名（含引号）。
+ * 不同板卡的引脚和量程不要散落在三环计算中。 */
+#ifndef MOTO_BOARD_HEADER
+#define MOTO_BOARD_HEADER "moto_board_4310.h"
 #endif
-#include "usart.h"
-#include "_myMath.h"
+#include MOTO_BOARD_HEADER
+#include "moto_timing.h"
 #include "foc_algo.h"
-#include "encoder.h"   /* 编码器模块（自带 g_enc 变量组） */
-
-
-/*==============================================================================
- * 一、板级开关
- *============================================================================*/
-
-#define ISR_PROBE_ENABLE        (1)     /* PC13 中断探针：电流环中断里翻转，量中断周期/占用率 */
-
-#define DRV_EN_ENABLE           (0)     /* 驱动使能脚开关（0 = 不碰任何 GPIO） */
-#define DRV_EN_PORT             GPIOE
-#define DRV_EN_PIN              GPIO_PIN_7
-#define DRV_EN_ON               GPIO_PIN_SET
-#define DRV_EN_OFF              GPIO_PIN_RESET
-
-
-/*==============================================================================
- * 二、定时器 / PWM
- *============================================================================*/
-
-#define PWM_Set_CCR_A(x)        TIM1->CCR1 = (uint16_t)(x)
-#define PWM_Set_CCR_B(x)        TIM1->CCR2 = (uint16_t)(x)
-#define PWM_Set_CCR_C(x)        TIM1->CCR3 = (uint16_t)(x)
-#define M_ARR                   ((float)TIM1->ARR)      /* 自动重装载值 4249 */
-
-/* 占空比钳位：贴到 97% 以上 V0 采样窗口会被压窄，ADC 落进开关振铃 */
-#define PWM_DUTY_MIN            (0.03f)
-#define PWM_DUTY_MAX            (0.97f)
-#define PWM_DutyClamp(d)        _myClamp((d), PWM_DUTY_MIN, PWM_DUTY_MAX)
-
-
-/*==============================================================================
- * 三、ADC 采样通道映射（须与 CubeMX 注入组 Rank 一致）
- *============================================================================*/
-
-#define ADC_Get_I_A()           ADC1->JDR1     /* Rank1: ADC1_CH12 = PB1 = A 相 */
-#define ADC_Get_I_B()           ADC2->JDR1     /* Rank1: ADC2_CH3 = PA6 = B 相 */
-#define ADC_Get_I_C()           ADC1->JDR2     /* 当前 = 母线电压码值，C 相走 Ic = −(Ia+Ib) */
-#define ADC_Get_VBUS()          ADC1->JDR2     /* Rank2: ADC1_CH1 = PA0 = 母线电压 */
-
-/* 注入组过采样倍率（16× 固定，配在 adc.c 的 USER CODE 里） */
-#define ADC_OVS_RATIO_MAX       (16u)
-
-
-/* C 相电流来源：0 = 重构 Ic = −(Ia+Ib)；1 = 直采 ADC1->JDR2 */
-#define IC_SOURCE_DIRECT        (0u)
-
-
-/*==============================================================================
- * 四、采样链口径
- * Board3：50mΩ 串在半桥中点↔电机侧，INA240A1 20V/V，REF 中点 1.65V
- * → S = 20 × 50mΩ = 1.00 V/A，量程 ±1.65A，1 LSB = 0.81mA
- *============================================================================*/
-
-#define I_SENSE_SENS_V_PER_A    (1.0f)          /* 等效灵敏度 S = 增益 × 分流电阻 V/A */
-
-#define ADC_Res_mOhm            (50.0f)         /* 分流电阻 mΩ（仅追溯用） */
-#define ADC_I_Gain              ( I_SENSE_SENS_V_PER_A / (ADC_Res_mOhm * 0.001f) )
-#define ADC_Vref_mV             (3300.0f)       /* ADC 参考电压 mV */
-#define ADC_MaxVal              (4095.0f)       /* 12 位满量程 */
-
-#define ADCi_2_A                ( ADC_Vref_mV / ADC_I_Gain / ADC_Res_mOhm / ADC_MaxVal )  /* A/LSB */
-#define ADC_I_Range_A           (1.65f / (ADC_I_Gain * ADC_Res_mOhm * 0.001f))             /* 理论量程 A */
-
-/* 采样符号：相线采样（IN+ = 半桥侧）→ 电流入电机时码值变大 → +1 */
-#define I_SENSE_SIGN            (+1.0f)
-
-/* 三相增益补偿：以 A 相为基准，Ic 是重构的不用单独补 */
-#define I_SENSE_GAIN_A          (1.0000f)
-#define I_SENSE_GAIN_B          (1.0675f)       /* = 1/0.9371，实测 Ib 偏低 */
-#define I_SENSE_GAIN_C          (1.0000f)       /* 仅 C 相直采时用 */
-
-/* 符号 + 增益一趟乘完 */
-#define ADC_To_Ampere_G(offset, raw, g) \
-        ( ((float)(raw) - (offset)) * ADCi_2_A * I_SENSE_SIGN * (g) )
-
-/* 码值 → 安培（零点由 Moto_Current_Offset_Calib 上电校准） */
-static inline float ADC_To_Ampere(float offset, uint32_t raw)
-{
-    return ((float)raw - offset) * ADCi_2_A * I_SENSE_SIGN;
-}
-
-/* 母线电压：R16=20K / R19=1K → 分压比 1/21 */
-#define ADC_U_Gain              (1.0f / 21.0f)
-#define ADCU_2_V                ( ADC_Vref_mV / ADC_MaxVal / ADC_U_Gain * 0.001f )   /* V/LSB */
-
+#include "encoder.h"
 
 /*==============================================================================
  * 五、4310 电机参数
@@ -124,7 +34,6 @@ static inline float ADC_To_Ampere(float offset, uint32_t raw)
 #define IF_RAMP_BYPASS_IF   (0u)    /* I/F 强拖段 0 = 按斜率爬，1 = 阶跃 */
 #define IF_RAMP_BYPASS_SL   (1u)    /* SMO 闭环段 0 = 按斜率爬，1 = 阶跃 */
 
-#define Cur_Loop_Fre            (20000.0f)      /* 电流环频率 = PWM 20 kHz */
 
 
 /*==============================================================================
@@ -194,7 +103,7 @@ static inline float ADC_To_Ampere(float offset, uint32_t raw)
 #ifndef SPD_ZERO_BRAKE_AW
 #define SPD_ZERO_BRAKE_AW      (0.06f)
 #endif
-#define SPD_BETA_DEF            (0.85f)     /* 2-DOF PI 设定值比例权重（压阶跃超调至 <2%） */
+#define SPD_BETA_DEF            (0.85f)     /* 2-DOF PI 设定值比例权重（仅影响有感纯速度模式设定路径） */
 
 #define ANG_EN_DEF          (0u)        /* 角度环默认关闭（纯速度环低速） */
 #define SPD_LOW_RPM         (30.0f)     /* 保留兼容字段（低速增益放大已取消） */
@@ -215,11 +124,8 @@ static inline float ADC_To_Ampere(float offset, uint32_t raw)
 #define POS_VMAX_DEF        (60.0f)     /* 位置环输出转速上限 rpm */
 #define POS_ACC_RPM_S       (900.0f)    /* 位置轨迹角加速度 rpm/s（梯形规划） */
 
-#define SPD_LOOP_DIV        (2u)        /* 速度外环分频：20kHz/2 = 10 kHz */
-#define POS_LOOP_DIV        (20u)       /* 位置外环分频：20kHz/20 = 1 kHz */
 
 #define COG_ENABLE          (1)         /* 抗齿槽补偿总开关（标定 0x38 / 开关 0x37 / 擦除 0x39） */
-#define COG_RAMP_TICKS      (200u)      /* 20 kHz 下手动开关过渡 10 ms */
 
 #define CUR_LPF_EN          (0)         /* 电流反馈二阶低通开关（高带宽让路，关） */
 #define CUR_LPF_FC          (1500.0f)   /* 截止频率 Hz */
@@ -268,7 +174,7 @@ enum Moto_Mode      /* 二级状态机 */
     Speed_Mode,         /* 有感速度环 */
     Identify_Mode,      /* 参数自整定 */
     Position_Mode,      /* 位置环 */
-    Velocity_Mode,      /* 速度（待做） */
+    Velocity_Mode,      /* 旧速度枚举，保留协议编号，实际使用 Speed_Mode */
     Location_Mode,      /* 位置（旧占位） */
     IF_Mode,            /* I/F 强拖 */
     SL_Speed_Mode       /* 无感速度环 */
@@ -281,6 +187,36 @@ enum OL_Stage       /* 开环三个小阶段 */
     OL_RUN              /* 匀速 */
 };
 
+/* 下列值同时出现在 0x77 页 202 和诊断组。字段仍用 uint8_t，
+ * 不把编译器相关的 enum 宽度写入共享结构或协议。 */
+enum MotoPositionPhase {
+    POS_IDLE = 0, POS_ACCEL = 1, POS_CRUISE = 2, POS_DECEL = 3,
+    POS_SETTLING = 4, POS_ARRIVED = 5,
+    POS_FAULT_FOLLOW = 11, POS_FAULT_STALL = 12,
+    POS_FAULT_TIMEOUT = 13, POS_FAULT_RANGE = 14
+};
+enum MotoPositionRequest {
+    POS_REQ_NONE = 0, POS_REQ_SINGLE_RAD = 1, POS_REQ_ABS_DEG = 2,
+    POS_REQ_REL_DEG = 3, POS_REQ_RETURN_DEG = 4
+};
+#define POS_FIT_SPEED  1u
+#define POS_FIT_ANGLE  2u
+
+/* 主循环先写 request 再发布 pending，位置中断取走后清 pending。
+ * 其余运行量由控制中断更新，主循环回读多字段时需取得一致快照。 */
+typedef struct {
+    __IO float request;             /* pending=1 时为弧度，其余位置命令为度 */
+    __IO float ff;                  /* 速度前馈比例，0～1 */
+    __IO float goal, ref, meas;     /* 终点、轨迹、滤波反馈，多圈连续角度（度） */
+    __IO float velocity, accel;      /* 规划速度 RPM，规划加速度 RPM/s */
+    __IO uint8_t pending;           /* 0 无，1 单圈，2 绝对，3 相对，4 三次往返 */
+    __IO uint8_t phase;             /* 0 停，1～3 运动，4 整定，5 到位，11～14 保护 */
+    __IO uint8_t auto_run, s_curve; /* 往返运行标志、32 拍速度平滑开关 */
+    __IO uint8_t fit;               /* 位 0 修正测速，位 1 修正机械角 */
+} MotoServoState;
+
+/* 公共变量使用原工程字段名，以兼容 tune.def、标定、Keil 观察窗口及上位机。
+ * tgt 为用户或外环目标，ref 为处理后的给定，meas 为测量值。 */
 struct Moto_Param
 {
     /**** 状态 ****/
@@ -288,7 +224,10 @@ struct Moto_Param
     __IO enum Moto_Mode   Mode;
 
     /**** 电机参数 ****/
-    __IO float pos_acc, if_align, low_gain, vlow_gain;
+    __IO float pos_acc;     /* 轨迹加速度上限 RPM/s，符号由规划器决定 */
+    __IO float if_align;    /* I/F 初始对齐 d 轴电流 A */
+    __IO float low_gain;    /* 保留原参数槽位，不再参与速度 PI */
+    __IO float vlow_gain;   /* 同上，保留结构布局与旧参数兼容性 */
     __IO float DC;          /* 母线电压 V */
     __IO float Rs;          /* 相电阻 Ω */
     __IO float Ls;          /* 相电感 H */
@@ -312,8 +251,8 @@ struct Moto_Param
     float      Ia, Ib, Ic;      /* 三相电流 A */
 
     /**** 目标值 ****/
-    __IO float Id_tgt;      /* A */
-    __IO float Iq_tgt;      /* A */
+    __IO float Id_tgt;      /* d 轴外部给定 A，尚未经过斜坡与矢量限幅 */
+    __IO float Iq_tgt;      /* 手动或外环给定 A，加入齿槽前馈前的值 */
 
     /**** 校准数据（存 Flash，上电 Calib_Load 读回）****/
     __IO float   theta_off;         /* 电角度零点 rad */
@@ -322,7 +261,7 @@ struct Moto_Param
     __IO uint8_t vofa_grp;          /* VOFA 显示组 */
 
     __IO float   cur_kp;            /* 电流环 P V/A */
-    __IO float   cur_ki;            /* 电流环 I 增量 V/A */
+    __IO float   cur_ki;            /* 电流积分增益 Ki×Ts，V/A，PI 内不再乘周期 */
     __IO float   cur_bw;            /* 电流环带宽 Hz（与 cur_kp/cur_ki 联动） */
     float        cur_i_d;           /* d 轴积分累加 V */
     float        cur_i_q;           /* q 轴积分累加 V */
@@ -331,12 +270,12 @@ struct Moto_Param
 
     __IO uint8_t  spd_en;           /* 速度环使能 */
     __IO float    spd_kp;           /* 速度环 P A/rpm */
-    __IO float    spd_ki;           /* 速度环 I A/(rpm·s) */
+    __IO float    spd_ki;           /* 速度积分增益 A/(RPM·s)，PI 内须乘速度周期 */
     __IO float    spd_beta;         /* 速度环 2-DOF 设定值比例权重 0~1 */
     float         spd_ref_f;        /* 速度环设定值滤波内部状态 rpm */
     __IO float    spd_integ;        /* 速度环积分累加 A */
-    __IO uint32_t sweep_tick;
-    __IO uint16_t sweep_stable;
+    __IO uint32_t sweep_tick;      /* 从 1 开始的速度拍序号，0 表示没有扫频任务 */
+    __IO uint16_t sweep_stable;    /* 连续满足基速条件的速度拍数，达到 500 ms 后饱和 */
     __IO float    spd_target_rpm;   /* 速度目标 rpm（独立字段，不复用 Iq_tgt） */
     __IO float    spd_iq_max;       /* 速度环输出钳位 A */
 
@@ -356,16 +295,7 @@ struct Moto_Param
     __IO uint16_t smo_cal_cnt;      /* 零偏校准计数 */
     __IO uint8_t  smo_cal_on;       /* 零偏校准进行中 */
 
-    struct {
-        __IO float request;             /* pending=1 时为弧度，其余位置命令为度 */
-        __IO float ff;                  /* 速度前馈比例，0～1 */
-        __IO float goal, ref, meas;     /* 终点、轨迹、滤波反馈，多圈连续角度（度） */
-        __IO float velocity, accel;      /* 规划速度 RPM，规划加速度 RPM/s */
-        __IO uint8_t pending;           /* 0 无，1 单圈，2 绝对，3 相对，4 三次往返 */
-        __IO uint8_t phase;             /* 0 停，1～3 运动，4 整定，5 到位，11～14 保护 */
-        __IO uint8_t auto_run, s_curve; /* 往返运行标志、32 拍速度平滑开关 */
-        __IO uint8_t fit;               /* 位 0 修正测速，位 1 修正机械角 */
-    } servo;
+    MotoServoState servo;          /* 命令邮箱与组 11 快照，字段次序保持不变 */
     __IO float    pos_tgt;          /* 位置目标机械角 rad */
     __IO float    pos_ref;          /* 斜坡后目标角 rad */
     __IO float    pos_kp;           /* 位置环 P：rpm/rad */
@@ -389,7 +319,7 @@ struct Moto_Param
     __IO float    ADC_offet_Ic;     /* C 相零点（直采时用） */
     uint32_t      ADC_raw_Ia;       /* 最近一次原始码值 */
     uint32_t      ADC_raw_Ib;
-    uint32_t      ADC_raw_Ic;       /* C 相原始码值 */
+    uint32_t      ADC_raw_Ic;       /* 三相直采时为 C 相原码，Board3 为母线原码 */
 
     /**** 开环状态 ****/
     __IO uint8_t ol_stage;          /* 开环阶段，取值见 OL_Stage */
@@ -420,7 +350,7 @@ extern struct Moto_Param M0_Param;
 extern volatile uint32_t g_adc_sequences;
 extern volatile uint8_t g_init_step;
 uint32_t Moto_HardwareFlags(void);
-extern volatile uint8_t g_stop_reason;  /* 最后一次停机来源 0=没停过 1=0x02 2=0xFF 3=保存/擦除 4=切模式 5=标定流程 6=零点校准 7=兜底 8=反馈无效 9=电流零偏无效 10=初始化失败 11=跟随超限 12=堵转 13=定位超时 14=位置边界或反馈条件改变 */
+extern volatile uint8_t g_stop_reason;  /* 最后一次停机来源 0=没停过 1=0x02 2=0xFF 3=保存/擦除 4=切模式 5=标定流程 6=零点校准 7=兜底 8=反馈或控制数值无效 9=电流零偏无效 10=初始化失败 11=跟随超限 12=堵转 13=定位超时 14=位置边界或反馈条件改变 */
 
 extern uint8_t g_enc_dir_lock;  /* 编码器方向锁定 0=自动 1=手动（0x5F 设） */
 

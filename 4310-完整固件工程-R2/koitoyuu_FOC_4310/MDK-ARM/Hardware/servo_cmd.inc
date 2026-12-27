@@ -43,9 +43,11 @@ static void Servo_Command(uint8_t cmd, float v)
         float end = cmd==0xd4 ? v : M0_Param.servo.goal+v;
         if (fabsf(v)<=POS_LIMIT_DEG && fabsf(end)<=POS_LIMIT_DEG &&
             (cmd!=0xd6 || (M0_Param.vofa_grp==VOFA_GRP_SERVO &&
-                M0_Param.servo.phase==5 && fabsf(v)>=1 && fabsf(v)<=90))) {
+                M0_Param.servo.phase == POS_ARRIVED && fabsf(v)>=1 && fabsf(v)<=90))) {
             M0_Param.servo.request=v;
-            M0_Param.servo.pending=cmd-0xd4+2;
+            /* 先发布参数，最后写入请求类型。中断只消费完整的一条。 */
+            M0_Param.servo.pending = (cmd == 0xd4) ? POS_REQ_ABS_DEG :
+                                     (cmd == 0xd5) ? POS_REQ_REL_DEG : POS_REQ_RETURN_DEG;
         }
     }
     __set_PRIMASK(mask);

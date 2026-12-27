@@ -46,20 +46,35 @@ static inline float foc_sat(float x)
     return x;
 }
 
-/* 角度归一化到 [0, 2π) */
-static inline float foc_wrap_2pi(float th)
+/* 正常角度在少量整圈内，保留原逐圈加减的浮点舍入。
+ * 极大数的浮点间距可能超过 2π，逐圈减法将不再改变角度。
+ * 仅大角走余数运算，非有限量原样传递，由控制入口识别并停机。 */
+static inline float foc_reduce_angle(float angle_rad)
 {
-    while (th >= FOC_2PI) { th -= FOC_2PI; }
-    while (th <  0.0f)    { th += FOC_2PI; }
-    return th;
+    if (fabsf(angle_rad) > 32.0f * FOC_2PI && isfinite(angle_rad)) {
+        return fmodf(angle_rad, FOC_2PI);
+    }
+    return angle_rad;
 }
 
-/* 角度归一化到 (-π, π] */
-static inline float foc_wrap_pi(float th)
+/* 归一化到 [0, 2π)，极小负数加一圈后可能舍入为 2π。 */
+static inline float foc_wrap_2pi(float angle_rad)
 {
-    while (th >  FOC_PI) { th -= FOC_2PI; }
-    while (th < -FOC_PI) { th += FOC_2PI; }
-    return th;
+    angle_rad = foc_reduce_angle(angle_rad);
+    if (!isfinite(angle_rad)) return angle_rad;
+    while (angle_rad >= FOC_2PI) angle_rad -= FOC_2PI;
+    while (angle_rad < 0.0f) angle_rad += FOC_2PI;
+    return angle_rad >= FOC_2PI ? 0.0f : angle_rad;
+}
+
+/* 最短角差，区间 [-π, π]。半圈时保留输入的正负方向。 */
+static inline float foc_wrap_pi(float angle_rad)
+{
+    angle_rad = foc_reduce_angle(angle_rad);
+    if (!isfinite(angle_rad)) return angle_rad;
+    while (angle_rad > FOC_PI) angle_rad -= FOC_2PI;
+    while (angle_rad < -FOC_PI) angle_rad += FOC_2PI;
+    return angle_rad;
 }
 
 /* 一阶低通：y = a*x + (1-a)*y_prev，*state 为历史输出 */

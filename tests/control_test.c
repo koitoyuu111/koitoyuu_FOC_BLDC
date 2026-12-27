@@ -41,7 +41,8 @@ void SMO_Init(void) {}
 void SMO_Update(float a, float b, float c, float d, float t) {}
 float Cog_Comp(void) { return 0.5f; }
 void Moto_DSP(struct Moto_Param *m) {}
-void Moto_upDate(struct Moto_Param *m) {}
+static unsigned pwm_updates;
+void Moto_upDate(struct Moto_Param *m) { ++pwm_updates; }
 void Moto_VOFA_Update(void) {}
 void Moto_OpenLoop_Stage(float a, float b) {}
 void Moto_OpenLoop_Angle(float t) {}
@@ -152,12 +153,12 @@ int main(void)
     Moto_Set_State(moto_Start);
     M0_Param.pos_tgt = 3.0f;
     M0_Param.Id_tgt = M0_Param.Iq_tgt = 0.7f;
-    s_pos_v = s_u_al_prev = s_u_be_prev = 2.0f;
-    s_pos_div = 2;
+    s_trajectory.raw_rpm = s_prev_alpha_v = s_prev_beta_v = 2.0f;
+    s_position_divider = 2;
     Moto_Set_State(moto_Stop);
     assert(M0_Param.pos_tgt == 1.0f && M0_Param.pos_ref == 1.0f);
     assert(!M0_Param.Id_tgt && !M0_Param.Iq_tgt);
-    assert(!s_pos_v && !s_pos_div && !s_u_al_prev && !s_u_be_prev);
+    assert(!s_trajectory.raw_rpm && !s_position_divider && !s_prev_alpha_v && !s_prev_beta_v);
     M0_Param.pos_tgt = 2.0f;
     tick(10);
     assert(M0_Param.pos_tgt == 2.0f);
@@ -169,16 +170,16 @@ int main(void)
     #define S M0_Param.servo
     for (int smooth=0;smooth<=1;smooth++) {
         S.s_curve=smooth; S.ff=1;
-        fake_pos=359/RAD_DEG;
+        fake_pos=359/POS_DEG_PER_RAD;
         Moto_Set_State(moto_Start);
-        S.request=10/RAD_DEG; S.pending=1;
+        S.request=10/POS_DEG_PER_RAD; S.pending=1;
         tick(20);
         assert(fabsf(S.goal-370)<.001f);
         float lastA=0, maxA=0;
         for (int i=0;i<5000;i++) {
             if (i==300) { assert(S.phase==5); S.pending=2; S.request=1080; }
             if (i==420) { assert(S.velocity>59 && M0_Param.spd_ref>58); S.pending=2; S.request=-360; }
-            fake_pos=foc_wrap_2pi(S.ref/RAD_DEG);
+            fake_pos=foc_wrap_2pi(S.ref/POS_DEG_PER_RAD);
             tick(20);
             assert(M0_Param.State==moto_Start && fabsf(S.accel)<901);
             if (smooth) assert(fabsf(S.accel-lastA)<57);
@@ -187,13 +188,13 @@ int main(void)
         printf("PASS 359->370, retarget +60 RPM to negative, curve=%d maxAccel=%.2f end=%.4f\n",smooth,maxA,S.meas);
         assert(S.phase==5 && fabsf(S.meas+360)<.001f && S.goal==-360);
         S.pending=3; S.request=5;
-        for(int i=0;i<400;i++){fake_pos=foc_wrap_2pi(S.ref/RAD_DEG);tick(20);}
+        for(int i=0;i<400;i++){fake_pos=foc_wrap_2pi(S.ref/POS_DEG_PER_RAD);tick(20);}
         assert(S.phase==5 && S.goal==-355);
         S.pending=4; S.request=30;
         int changes=0;
         for(int i=0;i<6000;i++){
             float prev=S.goal;
-            fake_pos=foc_wrap_2pi(S.ref/RAD_DEG);tick(20);
+            fake_pos=foc_wrap_2pi(S.ref/POS_DEG_PER_RAD);tick(20);
             changes+=S.goal!=prev;
         }
         assert(!S.auto_run && S.phase==5 && changes==6 && S.goal==-355);
@@ -210,11 +211,39 @@ int main(void)
     }
     S.phase=0; S.fit=3; g_enc.fit_ready=1; g_enc.fit_dir=1; g_enc.fit_error=.01f;
     Moto_Set_State(moto_Start);tick(1200);
-    assert(fabsf(S.meas-0.99f*RAD_DEG)<.001f && S.phase==5);
+    assert(fabsf(S.meas-0.99f*POS_DEG_PER_RAD)<.001f && S.phase==5);
     S.pending=4; S.request=45; tick(20);assert(S.auto_run);
     pending=CMD_STOP; tick(1);pending=0;
     assert(!S.auto_run && !S.pending && !S.phase && M0_Param.State==moto_Stop);
     puts("PASS servo protection, fit, settle, 3 returns and preemption");
+    /* 异常时必须停止；无效参考不能驱动 PWM，也不能触发整数溢出。 */
+    S.fit = 0;
+    M0_Param.pos_acc = 0;
+    Moto_Set_State(moto_Start);
+    tick(POS_LOOP_DIV);
+    assert(M0_Param.State == moto_Stop && S.phase == POS_FAULT_RANGE);
+    M0_Param.pos_acc = 900.0f;
+    Moto_Set_State(moto_Start);
+    S.pending = POS_REQ_ABS_DEG;
+    S.request = NAN;
+    tick(POS_LOOP_DIV);
+    assert(M0_Param.State == moto_Stop && S.phase == POS_FAULT_RANGE);
+
+    M0_Param.Mode = Current_Mode;
+    for (unsigned fault = 0; fault < 4; ++fault) {
+        unsigned before = pwm_updates;
+        Moto_Set_State(moto_Start);
+        assert(M0_Param.State == moto_Start);
+        if (fault == 0) M0_Param.DC = 0.0f;
+        if (fault == 1) M0_Param.Iq_tgt = INFINITY;
+        if (fault == 2) M0_Param.Id = NAN;
+        if (fault == 3) M0_Param.cur_kp = NAN;
+        Moto_Current_Loop();
+        assert(M0_Param.State == moto_Stop && g_stop_reason == 8u && pwm_updates == before);
+        M0_Param.DC = 24.0f;
+        M0_Param.Id = 0.0f;
+        M0_Param.cur_kp = 1.0f;
+    }
     #undef S
 
     ADC1->JDR1 = 0;

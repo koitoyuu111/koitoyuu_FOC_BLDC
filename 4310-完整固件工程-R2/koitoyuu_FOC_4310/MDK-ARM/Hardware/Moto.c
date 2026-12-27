@@ -600,8 +600,15 @@ void Moto_DSP(struct Moto_Param* moto)
     /**** 1. 读三相电流原始码值 + 母线电压 ****/
     moto->ADC_raw_Ia = ADC_Get_I_A();
     moto->ADC_raw_Ib = ADC_Get_I_B();
-    moto->ADC_raw_Ic = ADC_Get_I_C();  /* ⚠ ADC1 Rank2 为 CH1=PA0（母线电压） */
-    moto->vbus_v     = (float)moto->ADC_raw_Ic * ADCU_2_V;
+    /* Board3 的 JDR2 实际是母线电压。兼容旧观察字段，但计算始终按物理量取值。
+     * 三相独立采样的板卡须分别提供 ADC_Get_I_C 和 ADC_Get_VBUS。 */
+    const uint32_t bus_code = ADC_Get_VBUS();
+#if IC_SOURCE_DIRECT
+    moto->ADC_raw_Ic = ADC_Get_I_C();
+#else
+    moto->ADC_raw_Ic = bus_code;
+#endif
+    moto->vbus_v = (float)bus_code * ADCU_2_V;
 
     moto->Ia = ADC_To_Ampere_G(moto->ADC_offet_Ia, moto->ADC_raw_Ia, I_SENSE_GAIN_A);
     moto->Ib = ADC_To_Ampere_G(moto->ADC_offet_Ib, moto->ADC_raw_Ib, I_SENSE_GAIN_B);
@@ -610,16 +617,9 @@ void Moto_DSP(struct Moto_Param* moto)
      * 本分支不参与编译；等以后恢复三电阻直采时再启用） */
     moto->Ic = ADC_To_Ampere_G(moto->ADC_offet_Ic, moto->ADC_raw_Ic, I_SENSE_GAIN_C);
 #else
-    /*按用户要求切回重构：C 相直采受注入序列拖尾
-     * （16× 过采样时 C 要等 A 采完 ≈5.6µs，跨开关沿）+ A→C 串扰污染，
-     * Rank2 硬件转换保留不动（注入组 rank 数 = 2，见 Moto.h 的
-     *超窗教训），只是计算侧不用它。 */
+    /* 两相同步采样。三相无中线时 Ia+Ib+Ic=0，母线码值不能当作 C 相电流。 */
     moto->Ic = -(moto->Ia + moto->Ib);
 #endif
-
-    /* 三相实测后的可选增强（暂不启用）：基尔霍夫一致投影
-     * îa=(2Ia−Ib−Ic)/3 等可把每相噪声再压到 0.82 倍，但会把单通道的
-     * 零点漂移摊到三相 —— 先用直接实测值，跑稳了再试投影。 */
 
     /**** 4. Clarke：ABC → αβ ****/
     Moto_FOC_Clark(moto);

@@ -6,6 +6,17 @@
 
 
 /**** 对外接口（供 vofa_cmd / Moto.c 调用）****/
+/* 数值或反馈无效时复用协议中的停机原因 8。先撤销给定再走统一停止路径，
+ * 由 Moto_Set_State 清积分、撤销轨迹并写零占空比，不在中断中自动重启。 */
+static inline void Moto_StopInvalidFeedback(void)
+{
+    g_stop_reason = 8u;
+    M0_Param.Id_tgt = 0.0f;
+    M0_Param.Iq_tgt = 0.0f;
+    M0_Param.spd_target_rpm = 0.0f;
+    Moto_Set_State(moto_Stop);
+}
+
 void Moto_Handler(void);                /* 20 kHz 任务调度（ADC 中断里调） */
 
 void Moto_Current_Offset_Calib(void);   /* 电流零点校准 */
@@ -26,7 +37,7 @@ void    Moto_SL_Disengage(void);
 
 
 /**** 模块间接口（按功能拆分后，这几个函数被兄弟模块调用，外部不要直接用）****/
-void    Moto_Speed_PI(float spd_ref);   /* moto_speed.c：位置环 / 无感环复用 */
+void    Moto_Speed_PI(float reference_rpm);   /* moto_speed.c：位置环 / 无感环复用 */
 void    Moto_Speed_Loop(void);          /* moto_speed.c */
 void    Moto_Position_Reset(void);    /* 清轨迹速度和位置分频相位 */
 void    Moto_Position_Loop(void);       /* moto_pos.c    */

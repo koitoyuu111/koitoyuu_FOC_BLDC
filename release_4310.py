@@ -15,7 +15,7 @@ ROOT = Path(__file__).resolve().parent
 FW = "4310-完整固件工程-R2"
 OUT = ROOT / "dist" / "4310"
 IMAGES = ("4310_SWD.hex", "4310_APP_OTA.hex", "4310_Bootloader.hex")
-ARCHIVE_NAME = re.compile(r"(?:4310-完整工程|koitoyuu_24V_4310_[0-9]+\.[0-9]+\.[0-9]+)\.zip")
+ARCHIVE_NAME = re.compile(r"(?:4310-完整工程|koitoyuu_24V_4310_[0-9]+\.[0-9]+\.[0-9]+(?:\+[0-9]+)?)\.zip")
 
 
 def git(*args):
@@ -109,6 +109,10 @@ def main():
         protocol = project/"koitoyuu_FOC_4310/MDK-ARM/Hardware/vofa.h"
         version = int(re.search(r"#define\s+KOITOYUU_APP_VERSION\s+(\d+)u", protocol.read_text("utf8"))[1])
         release = f"{version//10000}.{version//100%100}.{version%100}"
+        # 兼容性重构不改变上位机读取的 5 位版本码，交付用构建号区分。
+        build_number = re.search(r"#define\s+KOITOYUU_APP_BUILD\s+(\d+)u", protocol.read_text("utf8"))
+        if build_number:
+            release += "+" + build_number[1]
         guides = publish_docs(project, stage, release, {
             "固件使用手册": "README.md", "固件代码结构": "固件代码结构.md", "固件更新记录": "固件更新记录.md",
         })
