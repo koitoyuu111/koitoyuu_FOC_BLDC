@@ -56,6 +56,16 @@ static void Servo_Command(uint8_t cmd, float v)
         }
         return;
     }
+    /* 0xD9 一次提交两档对照，避免断线后留下待生效的附加参数。
+     * 数值为 0x360000 + (有符号整度偏移 + 90) × 1024 + 前馈千分数。 */
+    float test_ff = 0.0f;
+    if (cmd == 0xd9) {
+        if (!(v >= 0x360000 && v < 0x360000 + 181*1024) || v != (uint32_t)v) return;
+        uint32_t data = (uint32_t)v - 0x360000u;
+        if ((data & 1023u) > 1000u) return;
+        test_ff = (float)(data & 1023u) / 1000.0f;
+        v = (float)(data >> 10) - 90.0f;
+    }
     uint32_t mask=__get_PRIMASK();
     __disable_irq();
     if (M0_Param.Mode==Position_Mode && M0_Param.State==moto_Start &&
@@ -64,12 +74,14 @@ static void Servo_Command(uint8_t cmd, float v)
         (M0_Param.vofa_grp==VOFA_GRP_SERVO || M0_Param.vofa_grp==VOFA_GRP_POS)) {
         float end = cmd==0xd4 ? v : M0_Param.servo.goal+v;
         if (fabsf(v)<=POS_LIMIT_DEG && fabsf(end)<=POS_LIMIT_DEG &&
-            (cmd!=0xd6 || (M0_Param.vofa_grp==VOFA_GRP_SERVO &&
+            ((cmd!=0xd6 && cmd!=0xd9) || (M0_Param.vofa_grp==VOFA_GRP_SERVO &&
                 M0_Param.servo.phase == POS_ARRIVED && fabsf(v)>=1 && fabsf(v)<=90))) {
             M0_Param.servo.request=v;
+            M0_Param.servo.test_ff=test_ff;
             /* 先发布参数，最后写入请求类型。中断只消费完整的一条。 */
             M0_Param.servo.pending = (cmd == 0xd4) ? POS_REQ_ABS_DEG :
-                                     (cmd == 0xd5) ? POS_REQ_REL_DEG : POS_REQ_RETURN_DEG;
+                                     (cmd == 0xd5) ? POS_REQ_REL_DEG :
+                                     (cmd == 0xd9) ? POS_REQ_FF_PAIR : POS_REQ_RETURN_DEG;
         }
     }
     __set_PRIMASK(mask);

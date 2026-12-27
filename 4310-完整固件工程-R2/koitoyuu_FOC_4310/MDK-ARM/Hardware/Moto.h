@@ -197,7 +197,7 @@ enum MotoPositionPhase {
 };
 enum MotoPositionRequest {
     POS_REQ_NONE = 0, POS_REQ_SINGLE_RAD = 1, POS_REQ_ABS_DEG = 2,
-    POS_REQ_REL_DEG = 3, POS_REQ_RETURN_DEG = 4
+    POS_REQ_REL_DEG = 3, POS_REQ_RETURN_DEG = 4, POS_REQ_FF_PAIR = 5
 };
 #define POS_FIT_SPEED  1u
 #define POS_FIT_ANGLE  2u
@@ -206,10 +206,11 @@ enum MotoPositionRequest {
  * 其余运行量由控制中断更新，主循环回读多字段时需取得一致快照。 */
 typedef struct {
     __IO float request;             /* pending=1 时为弧度，其余位置命令为度 */
+    __IO float test_ff;             /* 前馈对照第二轮临时系数，仅自动试验使用 */
     __IO float ff;                  /* 速度前馈比例，0～1 */
     __IO float goal, ref, meas;     /* 终点、轨迹、滤波反馈，多圈连续角度（度） */
     __IO float velocity, accel;      /* 规划速度 RPM，规划加速度 RPM/s */
-    __IO uint8_t pending;           /* 0 无，1 单圈，2 绝对，3 相对，4 三次往返 */
+    __IO uint8_t pending;           /* 0 无，1 单圈，2 绝对，3 相对，4 三次往返，5 两档对照 */
     __IO uint8_t phase;             /* 0 停，1～3 运动，4 整定，5 到位，11～14 保护 */
     __IO uint8_t auto_run, s_curve; /* 往返运行标志、32 拍速度平滑开关 */
     __IO uint8_t fit;               /* 位 0 修正测速，位 1 修正机械角 */
@@ -306,6 +307,8 @@ struct Moto_Param
     __IO uint16_t cog_permille, cog_delay_us; /* 仅停机可改，存于 RAM */
     __IO int32_t cog_friction_ua;    /* 双向标定摩擦半差统计值，单位 µA */
     __IO uint8_t cog_friction_valid; /* 本次标定已获得半差统计 */
+    __IO uint32_t cog_test_ticks;  /* 非零时为组 9 关/开对照剩余电流拍数 */
+    __IO float cog_test_rpm;       /* 仅在原转速下进行对照，目标变化即撤销 */
     __IO uint8_t  cog_en;           /* 1 = 齿槽前馈开 */
     __IO uint8_t  cog_cal;          /* 1 = 齿槽标定中（此时不加补偿） */
     __IO float    cog_hold_iq;      /* 标定期间 Iq 下限 A（0 = 不垫底） */

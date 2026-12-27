@@ -29,6 +29,7 @@
  *   Moto_FOC_SVPWM_0()                 为三相电压叠加共模偏置
  ============================================================================*/
 
+#include "moto_trace.h"
 #include "Moto.h"
 #include "moto_damping.h"
 #include "Stspin32G4.h"   /*要显示 STSPIN32G4 故障状态字节 */
@@ -592,7 +593,7 @@ void Moto_Init(void)
     M0_Param.pos_vmax = POS_VMAX_DEF;
     M0_Param.pos_err  = 0.0f;
 
-    /* 齿槽前馈默认关闭，需有效标定表并手动开启。
+    /* 齿槽前馈默认关闭，有效标定表与已保存配置匹配时才在 Tune_Load 恢复。
      * 表本身在 Calib_Load() 里从 Flash 读进来（读不到就保持无效）。 */
     M0_Param.cog_permille=1000;
     M0_Param.cog_delay_us=(uint16_t)(COG_COMP_DELAY_S*1e6f+0.5f);
@@ -609,7 +610,7 @@ void Moto_Init(void)
     /* 先设置默认值，再尝试载入零点和方向。calib_ok 记录载入结果，不代表运行许可。 */
     M0_Param.calib_ok = Calib_Load();
 
-    /* 表仍从 Flash 读取，前馈仅由 0x37 显式开启。 */
+    /* 旧参数页没有补偿配置。上电按关闭处理，后续由 Tune_Load 验证并恢复。 */
     M0_Param.cog_en = 0u;
 
     /* 启动采样链前配置编码器 SPI 和 DMA。 */
@@ -873,7 +874,7 @@ void Moto_VOFA_BuildFrame(float *ch)
         ch[3]  = M0_Param.Iq_tgt;
         ch[4]  = M0_Param.Iq;
         ch[5]  = M0_Param.cog_comp;
-        ch[6]  = (float)M0_Param.cog_en;
+        ch[6]  = (float)(M0_Param.cog_en || BENCH_COG_ACTIVE(M0_Param));
         ch[7]  = (float)Cog_IsValid();
         ch[8]  = g_enc.rpm_raw * M0_Param.enc_dir;
         ch[9]  = M0_Param.iq_applied_ref;

@@ -18,6 +18,7 @@ static struct {uint32_t JDR2;} fake_adc;
 #include "vofa.c"
 #define TUNE_SIM
 #include "vofa_cmd.c"
+Cog_Data g_cog;
 #include "Calib.c"
 
 static uint8_t healthy = 1, offset_ready = 1;
@@ -189,7 +190,7 @@ int main(void)
         cmd(0x31,11);M0_Param.State=moto_Start;M0_Param.servo.phase=5;
         cmd(0xd1,0);cmd(0xd6,91);assert(!M0_Param.servo.pending && M0_Param.servo.ff==.7f);
         cmd(0xd6,30);assert(M0_Param.servo.pending==4);
-        cmd(0x77,256+202);assert(strstr(reply,"253,202,30501,"));
+        cmd(0x77,256+202);assert(strstr(reply,"253,202,30600,"));
         M0_Param=saved;
     }
     cmd(CMD_VOFA_GRP, 8); assert(M0_Param.vofa_grp == VOFA_GRP_IDENTIFY);
@@ -286,7 +287,7 @@ int main(void)
         v[0]=5;v[1]=0.25f;v[2]=0.001f;v[10]=480;v[24]=24;
         Tune_Apply(v);
         cmd(0x70,128);
-        assert(!strncmp(reply,"\n@4310,1,254,0,30501,",21));
+        assert(!strncmp(reply,"\n@4310,1,254,0,30600,",21));
         puts(reply);
         tag=Tune_Tag(v);
         cmd(0x71,(float)tag);
@@ -368,7 +369,7 @@ int main(void)
         assert(!Fit_Valid((float[14]){[12]=0.03f}));
         for(unsigned page=194;page<=197;page++){
             uint32_t w[13]={0};w[2]=page; Fit_Status(w);
-            assert(w[3]==30501 && w[11]==tag);
+            assert(w[3]==30600 && w[11]==tag);
             assert(!memcmp(w+7,cf+4*(page-194),page==197?8:16));
         }
         { uint32_t w[13]={0};Fit_Health(w);assert(w[6]==g_enc.accepted && (w[4]&1));
@@ -413,6 +414,42 @@ int main(void)
         M0_Param.sweep_stable=5000;cmd(0xa0,23089);assert(M0_Param.sweep_tick==1);
         cmd(0xa0,0);assert(!M0_Param.sweep_tick && !M0_Param.sweep_stable);
         puts("PASS encoder RAM / switch / stop guard / reload / dual-page CRC recovery");
+    }
+    {
+        uint32_t w[13]={0};
+        M0_Param.State=moto_Stop;
+        M0_Param.calib_ok=1; healthy=valid_cog=1;
+        M0_Param.enc_dir=1; M0_Param.theta_off=.125f;
+        M0_Param.servo.ff=0;
+        Comp_Status(w);
+        CompConfig c={15,.88f,850,420};
+        cmd(0xc2,w[10]); cmd(0xc3,15); cmd(0xc4,.88f);
+        cmd(0xc5,850); cmd(0xc6,420); cmd(0xc7,Comp_Tag(&c)^0x361001u);
+        assert(!comp_code && M0_Param.servo.ff==.88f && M0_Param.cog_en && g_enc.fit_on && M0_Param.servo.fit==3);
+        cmd(0xc8,Comp_Tag(&c));ticks+=3001;cmd(0xc9,Comp_Tag(&c)^0x361002u);
+        assert(comp_code==2);
+        cmd(0xc8,Comp_Tag(&c));cmd(0xc9,Comp_Tag(&c)^0x361002u);
+        assert(!comp_code && Tune_Sections()==RECORD_COMP);
+        M0_Param.servo.ff=0; M0_Param.cog_en=0; Tune_Load();Comp_Status(w);
+        assert((w[4]&7)==7 && M0_Param.servo.ff==.88f && M0_Param.cog_en && g_enc.fit_on);
+        M0_Param.servo.ff=.5f;
+        tune_fail=1; Comp_Status(w); cmd(0xc8,w[10]);cmd(0xc9,w[10]^0x361002u);
+        assert(comp_code==4);tune_fail=0;Tune_Load();assert(M0_Param.servo.ff==.88f);
+        M0_Param.enc_dir=-1;Tune_Load();assert(!M0_Param.cog_en && !g_enc.fit_on && !M0_Param.servo.fit);
+        M0_Param.State=moto_Start;cmd(0xc2,0);assert(comp_code==1);
+        M0_Param.Mode=Current_Mode;M0_Param.cur_ang_src=CUR_ANG_ENC;
+        M0_Param.Id_tgt=M0_Param.Iq_tgt=M0_Param.Id=M0_Param.Iq=g_enc.rpm=0;
+        M0_Param.vofa_grp=2;Trace_Arm(0);cmd(0xd7,13825);assert(s_pulse);
+        for(int i=0;i<192;i++) {
+            float d=Trace_IdTarget();
+            assert(d==(i<32?0:.3f));Trace_Sample(d,0);
+        }
+        assert(!s_pulse && Trace_IdTarget()==0 && trace_pre==32 && s_trace_state==TRACE_READY);
+        M0_Param.Mode=Speed_Mode;M0_Param.vofa_grp=9;
+        M0_Param.spd_target_rpm=200;g_enc.rpm=-200;
+        cmd(0xd8,13826);assert(M0_Param.cog_test_ticks==BENCH_COG_HALF*2);
+        cmd(0x37,0);assert(!M0_Param.cog_test_ticks);
+        puts("PASS compensation transaction, recovery, pulse, compare");
     }
     puts("PASS: protocol, split frames, overflow, stop priority, command gates, query, calibration");
     return 0;

@@ -2,9 +2,7 @@
 #define __VOFA_H_
 
 /* 统一调参、编码器、位置诊断与交付版本，独立于 Flash 记录格式。 */
-#define KOITOYUU_APP_VERSION 30501u
-/* 同一 App 协议版本下的工程构建号。上位机按 30501 进行严格匹配。 */
-#define KOITOYUU_APP_BUILD 3u
+#define KOITOYUU_APP_VERSION 30600u
 
 /* vofa.h  命令号、运行状态与收发入口。
  * VOFA_Init 注册端口，采样中断通过 VOFA_NeedFrame 判断是否组帧，主循环 VOFA_Poll 处理命令和发送。 */
@@ -119,7 +117,8 @@ enum VOFA_CmdId
     CMD_TRACE_ARM       = 0x76,     /* 1 等待有感电流目标变化，0 取消 */
     CMD_TRACE_READ      = 0x77,     /* 仅通过 USB 读取 */
     /* 0xB0～BF 暂存编码器系数，0x7E/7F 控制与保存，0xC0 调齿槽，0xC1 自检。
- * 0xD0～D6 设置位置参数与目标，0x77 的 194～202 页返回扩展诊断。 */
+ * 0xD0～D6 设置位置参数与目标，0x77 的 194～204 页返回扩展诊断。
+ * 0xC2～C9 用于补偿配置的 RAM 应用与独立 Flash 提交。 */
     CMD_EMERGENCY       = VOFA_ESTOP_ID      /* 急停 */
 };
 

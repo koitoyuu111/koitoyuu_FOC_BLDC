@@ -209,6 +209,7 @@ void Moto_Current_Reset(void)
     s_prev_beta_v = 0.0f;
     s_cog_ticks = 0u;
     M0_Param.iq_applied_ref = 0.0f;
+    M0_Param.cog_test_ticks = 0u;
     Trace_Interrupted();
     M0_Param.cog_comp = 0.0f;
     M0_Param.Ud = 0.0f;
@@ -359,7 +360,7 @@ static void Cur_FilterFeedback(void)
 static void Cur_RampReference(float step_a)
 {
     float id_ref_a, iq_ref_a;
-    id_ref_a = M0_Param.Id_tgt;
+    id_ref_a = Trace_IdTarget();
     iq_ref_a = M0_Param.Iq_tgt;
 
     /* 开环对齐只给 d 轴电流，q 轴清零。此阶段不使用外部转矩目标。 */
@@ -396,7 +397,7 @@ static void Cur_UpdateCogging(void)
     {
         s_cog_ticks = 0u;
     }
-    else if (M0_Param.cog_en)
+    else if (M0_Param.cog_en || BENCH_COG_ACTIVE(M0_Param))
     {
         if (s_cog_ticks < COG_RAMP_TICKS) ++s_cog_ticks;
     }
@@ -551,6 +552,16 @@ void Moto_Current_Loop(void)
     }
     Cur_FilterFeedback();
 
+    /* 组 9 对照由 ADC 拍计时。模式、转速、组号或用户开关变化立即撤销临时覆盖。 */
+    if (M0_Param.cog_test_ticks) {
+        if (M0_Param.State != moto_Start || M0_Param.Mode != Speed_Mode ||
+            M0_Param.vofa_grp != VOFA_GRP_COMPARE || !M0_Param.spd_en || M0_Param.ang_on ||
+            M0_Param.cog_en || M0_Param.cog_cal || M0_Param.cur_ang_src != CUR_ANG_ENC ||
+            M0_Param.spd_target_rpm != M0_Param.cog_test_rpm ||
+            !(fabsf(g_enc.rpm*M0_Param.enc_dir-M0_Param.cog_test_rpm) < 50.0f))
+            M0_Param.cog_test_ticks = 0u;
+        else --M0_Param.cog_test_ticks;
+    }
     Cur_RampReference(step_a);
     Cur_UpdateCogging();
     id_ref_a = s_id_ramp_a;

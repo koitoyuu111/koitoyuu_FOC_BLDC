@@ -41,6 +41,8 @@ static uint8_t s_estop;
 #include "tune.inc"
 #include "speed_fit.inc"
 #include "servo_cmd.inc"
+#include "comp_config.inc"
+#include "bench_cmd.inc"
 
 /* 函数名  Vofa_Stop()    功能  停止控制并处理后台任务 */
 static void Vofa_Stop(uint8_t reason)
@@ -126,6 +128,8 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             words[0] = (uint32_t)v >> 8;
             words[1] = 253u;
             words[2] = (uint32_t)v & 255u;
+            if (words[2] == 203u) { Comp_Status(words); Reply_Words(words); return; }
+            if (words[2] == 204u) { Bench_Status(words); Reply_Words(words); return; }
             if (words[2] == 202u) { Servo_Status(words); Reply_Words(words); }
             else if (words[2] == 198u) { Fit_Health(words); Reply_Words(words); }
             else if (words[2] == 200u || words[2] == 201u) { Fit_TestReply(words); Reply_Words(words); }
@@ -134,6 +138,10 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             else if (Trace_Page(words[2], words)) Reply_Words(words);
         }
         return;
+    }
+    if (cmd_id>=0xc2 && cmd_id<=0xc9) { Comp_Command(cmd_id,v); return; }
+    if (comp_next && cmd_id!=CMD_HW_QUERY && cmd_id!=CMD_STATUS_QUERY && cmd_id!=CMD_DIAG_QUERY) {
+        comp_next=0; comp_code=2;
     }
     if (cmd_id == 0xc1) { Fit_TestStart(v); return; }
     if (cmd_id == 0xc0) { Fit_CogSet(v); return; }
@@ -170,7 +178,8 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
         return;
     }
     if ((cmd_id==CMD_POS_KP || cmd_id==CMD_POS_VMAX) && !Tune_Stopped()) return;
-    if (cmd_id>=0xd0 && cmd_id<=0xd6) { Servo_Command(cmd_id,v); return; }
+    if (cmd_id==0xd7 || cmd_id==0xd8) { Bench_Command(cmd_id,v); return; }
+    if ((cmd_id>=0xd0 && cmd_id<=0xd6) || cmd_id==0xd9) { Servo_Command(cmd_id,v); return; }
     if ((cmd_id == CMD_ID_TGT || cmd_id == CMD_IQ_TGT) && M0_Param.Mode!=Current_Mode &&
         !(M0_Param.Mode==Speed_Mode && !M0_Param.spd_en)) return;
     if (M0_Param.Mode==Position_Mode && (cmd_id==CMD_SPD_EN || cmd_id==CMD_OL_RPM)) return;
@@ -477,6 +486,7 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             break;
 
         case CMD_COG_EN:
+            M0_Param.cog_test_ticks = 0u;
             if (v == 0.0f) M0_Param.cog_en = 0u;
 #if COG_ENABLE
             else if (v == 1.0f && Cog_IsValid() && !Cog_AutoBusy() &&

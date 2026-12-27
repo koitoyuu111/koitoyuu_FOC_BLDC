@@ -49,6 +49,7 @@ static struct {
     uint16_t dwell_ticks;     /* 到位后的端点停留时间 */
     uint8_t started;
     uint8_t legs_left;
+    uint8_t ff_stage;         /* 0 常规，1 原前馈三次往返，2 临时前馈三次往返 */
 } s_position;
 
 /***********************************************************
@@ -61,6 +62,7 @@ void Moto_Position_Reset(void)
     MotoServoState *servo = &M0_Param.servo;
     s_position_divider = 0u;
     s_position.started = 0u;
+    s_position.ff_stage = 0u;
     Trajectory_Reset(&s_trajectory, 0.0f);
     servo->pending = POS_REQ_NONE;
     servo->auto_run = 0u;
@@ -135,7 +137,7 @@ static void Pos_StartReturnTest(float offset_deg)
 /***********************************************************
  * 函数名  Pos_AdvanceReturnTest()
  * @brief  在端点到位后计时并推进下一段
- * 输出    每端保持 500 ms，六段完成后清除自动标志并保持原目标。
+ * 输出    每端保持 500 ms，每档六段，最后一档完成后清除自动标志并保持原目标。
  * @note   仅到位状态调用。剩余段数异常时停机。
  ***********************************************************/
 static void Pos_AdvanceReturnTest(void)
@@ -147,7 +149,13 @@ static void Pos_AdvanceReturnTest(void)
     }
     if (++s_position.dwell_ticks < POS_TICKS_MS(500u)) return;
     if (--s_position.legs_left == 0u) {
-        M0_Param.servo.auto_run = 0u;
+        if (s_position.ff_stage == 1u) {
+            s_position.ff_stage = 2u;
+            Pos_StartReturnTest(s_position.offset_deg);
+        } else {
+            s_position.ff_stage = 0u;
+            M0_Param.servo.auto_run = 0u;
+        }
         return;
     }
     Pos_SetGoal(s_position.home_deg +
@@ -208,9 +216,13 @@ static uint8_t Pos_ConsumeRequest(void)
     case POS_REQ_REL_DEG:
         Pos_SetGoal(servo->goal + value);
         break;
+    case POS_REQ_FF_PAIR:
     case POS_REQ_RETURN_DEG:
         if (servo->phase != POS_ARRIVED || M0_Param.vofa_grp != VOFA_GRP_SERVO ||
             fabsf(value) < 1.0f || fabsf(value) > 90.0f) return 0u;
+        if (request == POS_REQ_FF_PAIR && !(servo->test_ff >= 0.0f && servo->test_ff <= 1.0f))
+            return 0u;
+        s_position.ff_stage = request == POS_REQ_FF_PAIR ? 1u : 0u;
         Pos_StartReturnTest(value);
         break;
     default:
@@ -234,8 +246,10 @@ static void Pos_SpeedReference(void)
     M0_Param.pos_err = (servo->ref - servo->meas) / POS_DEG_PER_RAD;
     M0_Param.ang_tgt = M0_Param.pos_ref;
     M0_Param.ang_on = 1u;
+    /* 对照仅替换第二组计算所用的比例，正常 RAM 设置和 Flash 均保持不变。 */
+    const float ff = s_position.ff_stage == 2u ? servo->test_ff : servo->ff;
     M0_Param.spd_ref = _myClamp(M0_Param.pos_kp * M0_Param.pos_err +
-                                servo->ff * servo->velocity,
+                                ff * servo->velocity,
                                 -M0_Param.pos_vmax, M0_Param.pos_vmax);
 }
 

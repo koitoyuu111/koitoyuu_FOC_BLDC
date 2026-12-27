@@ -15,6 +15,7 @@
 #include "moto_trace.h"
 #include <string.h>
 static volatile uint8_t s_trace_state;
+static volatile uint8_t s_pulse; /* 仅本次 ADC 捕获有效，绝不覆盖长期 Id_tgt */
 static volatile uint32_t trace_gen, trace_count, trace_wr, trace_pre, trace_flags;
 static volatile float trace_id, trace_iq, trace_bw, trace_kp, trace_ki;
 static volatile float trace_buf[TRACE_LEN][8];
@@ -26,6 +27,7 @@ static volatile float trace_buf[TRACE_LEN][8];
  ***********************************************************/
 static void Trace_Interrupted(void)
 {
+    s_pulse = 0u;
     if (s_trace_state == TRACE_ARMED || s_trace_state == TRACE_ACTIVE)
         s_trace_state = TRACE_ABORT;
 }
@@ -39,6 +41,7 @@ static void Trace_Interrupted(void)
  ***********************************************************/
 void Trace_Arm(uint8_t enable)
 {
+    s_pulse = 0u;
     s_trace_state = TRACE_IDLE;
     ++trace_gen;
     trace_count = trace_wr = trace_pre = 0u;
@@ -48,6 +51,30 @@ void Trace_Arm(uint8_t enable)
     s_trace_state = TRACE_ARMED;
     if (M0_Param.Mode != Current_Mode || M0_Param.State != moto_Start ||
         M0_Param.cur_ang_src != CUR_ANG_ENC) Trace_Interrupted();
+}
+
+/* 函数名 Trace_PulseBegin()   功能 在关中断的命令入口预置一次有限 Id 脉冲 */
+uint8_t Trace_PulseBegin(void)
+{
+    if (s_trace_state == TRACE_ARMED || s_trace_state == TRACE_ACTIVE) return 0u;
+    Trace_Arm(1u);
+    s_pulse = (s_trace_state == TRACE_ARMED);
+    return s_pulse;
+}
+
+/* 函数名 Trace_IdTarget()   功能 用捕获进度限定激励，32 拍预触发后输出 160 拍 */
+static inline float Trace_IdTarget(void)
+{
+    if (s_pulse) {
+        if (M0_Param.Id_tgt != 0.0f || M0_Param.Iq_tgt != 0.0f || M0_Param.cog_en ||
+            M0_Param.vofa_grp != VOFA_GRP_CUR || M0_Param.Mode != Current_Mode ||
+            M0_Param.State != moto_Start || M0_Param.cur_ang_src != CUR_ANG_ENC) {
+            Trace_Interrupted();
+        } else if (trace_count >= TRACE_PRE && trace_count < TRACE_LEN) {
+            return 0.30f;
+        }
+    }
+    return M0_Param.Id_tgt;
 }
 
 /***********************************************************
@@ -62,8 +89,10 @@ static void Trace_Sample(float d, float q)
     volatile float *row;
     if (M0_Param.Mode != Current_Mode || M0_Param.State != moto_Start ||
         M0_Param.cur_ang_src != CUR_ANG_ENC) { Trace_Interrupted(); return; }
+    const float target = Trace_IdTarget();
+    if (s_trace_state == TRACE_ABORT) return;
     if (s_trace_state == TRACE_ARMED &&
-        (trace_id != M0_Param.Id_tgt || trace_iq != M0_Param.Iq_tgt))
+        (trace_id != target || trace_iq != M0_Param.Iq_tgt))
     {
         trace_pre = trace_count;
         trace_flags = M0_Param.cog_en | ((uint32_t)Moto_Current_GetDamping() << 1);
@@ -73,7 +102,7 @@ static void Trace_Sample(float d, float q)
         s_trace_state = TRACE_ACTIVE;
     }
     row = trace_buf[trace_wr];
-    row[0] = M0_Param.Id_tgt; row[1] = M0_Param.Iq_tgt;
+    row[0] = target; row[1] = M0_Param.Iq_tgt;
     row[2] = d; row[3] = q;
     row[4] = M0_Param.Id; row[5] = M0_Param.Iq;
     row[6] = M0_Param.Ud; row[7] = M0_Param.Uq;
@@ -82,7 +111,7 @@ static void Trace_Sample(float d, float q)
     {
         if (trace_count < TRACE_PRE) ++trace_count;
     }
-    else if (++trace_count == TRACE_LEN) s_trace_state = TRACE_READY;
+    else if (++trace_count == TRACE_LEN) { s_pulse = 0u; s_trace_state = TRACE_READY; }
 }
 
 /***********************************************************

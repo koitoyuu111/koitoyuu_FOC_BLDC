@@ -21,7 +21,7 @@
 
 /* 此文件由 vofa_cmd.c 在主循环侧包含。调参页不存运动目标、模式、使能命令或标定记录。 */
 #include <string.h>
-#define TUNE_VERSION 30100u
+#define TUNE_VERSION 30600u
 #define TUNE_N 31u
 #define TUNE_TOTAL 45u
 #define TUNE_MAGIC 0x334B544Bu
@@ -29,12 +29,35 @@
 #define TUNE_PAGE1 62u
 #define TUNE_MASK 0xffffffu
 
+/* 调参与补偿共用双页，但各自独立提交。未显式保存的一方不得从 RAM 偷带入 Flash。 */
+#define RECORD_TUNING   1u
+#define RECORD_COMP     2u
+typedef struct {
+    uint32_t switches;     /* bit0 齿槽，bit1 测速，bit2～3 位置模式测速/角度 */
+    float ff;              /* 位置环轨迹速度前馈 */
+    uint32_t permille;     /* 齿槽幅值千分比 */
+    uint32_t delay_us;     /* 齿槽延迟补偿，微秒 */
+} CompConfig;
+typedef struct {
+    CompConfig cfg;
+    uint32_t calib_crc, cog_crc, fit_crc; /* 绑定启用时依赖的方向、零点及补偿数据 */
+} CompRecord;
+typedef struct {
+    uint32_t magic, version, seq;
+    float values[TUNE_N];
+    uint32_t sections;
+    CompRecord comp;
+    uint32_t crc, seal;
+} TuneRecord;
 typedef struct {
     uint32_t magic, version, seq;
     float values[TUNE_N];
     uint32_t crc, seal;
-} TuneRecord;
-typedef char TuneSizeCheck[(sizeof(TuneRecord)==144u)?1:-1];
+} TuneRecord31;
+typedef char TuneSizeCheck[(sizeof(TuneRecord)==176u && sizeof(CompConfig)==16u &&
+                            sizeof(TuneRecord31)==144u)?1:-1];
+static uint8_t Comp_Valid(const CompConfig *cfg);
+static void Comp_Restore(const CompRecord *stored);
 
 static float tune_lpf, tune_flux, tune_kt, tune_cur_fre, tune_view[TUNE_TOTAL], tune_stage[TUNE_N];
 /* 3.0 版保存 29 个浮点数，校验和提交标志的位置提前 8 字节。 */
@@ -163,7 +186,10 @@ static uint8_t Tune_Write(uint8_t page,const TuneRecord *rec)
 static uint8_t Tune_Check(const TuneRecord *r)
 {
     return r->magic==TUNE_MAGIC && r->version==TUNE_VERSION &&
-        r->seal==~r->seq && r->crc==Tune_Crc(r,sizeof(*r)-8) && Tune_Valid(r->values);
+        r->seal==~r->seq && r->crc==Tune_Crc(r,sizeof(*r)-8) &&
+        r->sections && !(r->sections & ~(RECORD_TUNING | RECORD_COMP)) &&
+        (!(r->sections & RECORD_TUNING) || Tune_Valid(r->values)) &&
+        (!(r->sections & RECORD_COMP) || Comp_Valid(&r->comp.cfg));
 }
 /* 仅解码到 RAM，上电不擦除旧参数页。 */
 /* 函数名  Tune_Decode()    功能  兼容解码新旧记录 */
@@ -172,6 +198,14 @@ static uint8_t Tune_Decode(const TuneRecord *page, float *values)
     TuneRecord30 old;
     if (Tune_Check(page)) {
         memcpy(values,page->values,sizeof(tune_stage));
+        return 1;
+    }
+    if (page->version==30100u) {
+        TuneRecord31 prev;
+        memcpy(&prev,page,sizeof(prev));
+        if (prev.magic!=TUNE_MAGIC || prev.seal!=~prev.seq ||
+            prev.crc!=Tune_Crc(&prev,sizeof(prev)-8) || !Tune_Valid(prev.values)) return 0;
+        memcpy(values,prev.values,sizeof(prev.values));
         return 1;
     }
     if (page->version!=30000u) return 0;
@@ -185,6 +219,13 @@ static uint8_t Tune_Decode(const TuneRecord *page, float *values)
     if (!Tune_Valid(values) || values[4]>0.8f) return 0;
     values[29]=_myClamp(values[0]/(_2PI*values[28]),CUR_BW_MIN_HZ,CUR_BW_MAX_HZ);
     return 1;
+}
+
+/* 函数名  Tune_Sections()    功能  返回选中记录包含的有效分区，旧格式只有调参。 */
+static uint32_t Tune_Sections(void)
+{
+    if (!tune_slot) return 0;
+    return tune_legacy ? RECORD_TUNING : Tune_Page(tune_slot)->sections;
 }
 
 static void Fit_Load(void);
@@ -206,21 +247,42 @@ void Tune_Load(void)
         tune_seq=r->seq;
         tune_legacy=(uint8_t)(r->version!=TUNE_VERSION);
     }
-    if (tune_slot) Tune_Apply(tune_stage);
+    if (Tune_Sections() & RECORD_TUNING) Tune_Apply(tune_stage);
+    /* Fit_Load 会先关闭补偿并重建查找表，必须在它完成后再恢复开关。 */
     Fit_Load();
+    Comp_Restore((Tune_Sections() & RECORD_COMP) ? &Tune_Page(tune_slot)->comp : NULL);
 }
 
 /* 函数名  Tune_Save()    功能  写入新记录并核对 */
-static uint8_t Tune_Save(const float *v)
+static uint8_t Tune_Save(const float *v, const CompRecord *comp)
 {
-    TuneRecord rec;
+    TuneRecord rec={0};
     uint8_t dest=tune_slot==TUNE_PAGE0 ? TUNE_PAGE1 : TUNE_PAGE0;
-    if (tune_slot && !tune_legacy && memcmp(Tune_Page(tune_slot)->values,v,sizeof(rec.values))==0) return 1;
+    /* 两个入口互斥。保留上一条已落盘的另一分区，途中失败仍用原页。 */
+    if ((!v)==(!comp)) return 0;
+    if (tune_slot) {
+        const TuneRecord *old=Tune_Page(tune_slot);
+        if (tune_legacy) {
+            if (!Tune_Decode(old,rec.values)) return 0;
+            rec.sections=RECORD_TUNING;
+        } else {
+            if (!Tune_Check(old)) return 0;
+            rec=*old;
+            if ((v && (rec.sections & RECORD_TUNING) && !memcmp(rec.values,v,sizeof(rec.values))) ||
+                (comp && (rec.sections & RECORD_COMP) && !memcmp(&rec.comp,comp,sizeof(*comp)))) return 1;
+        }
+    }
+    if (v) {
+        memcpy(rec.values,v,sizeof(rec.values));
+        rec.sections|=RECORD_TUNING;
+    } else {
+        rec.comp=*comp;
+        rec.sections|=RECORD_COMP;
+    }
     rec.magic=TUNE_MAGIC;
     rec.version=TUNE_VERSION;
     rec.seq=tune_seq+1u;
     rec.seal=~rec.seq;
-    memcpy(rec.values,v,sizeof(rec.values));
     rec.crc=Tune_Crc(&rec,sizeof(rec)-8);
     if (!Tune_Write(dest,&rec) || memcmp(Tune_Page(dest),&rec,sizeof(rec))!=0 || !Tune_Check(Tune_Page(dest))) return 0;
     tune_seq=rec.seq;
@@ -262,14 +324,14 @@ static void Tune_Reply(uint32_t request)
     if (!pos) {
         tune_snapshot=request>>7;
         Tune_Read(tune_view);
-        tune_flags=(Tune_Stopped()?1u:0u)|(tune_slot?2u:0u)|
+        tune_flags=(Tune_Stopped()?1u:0u)|((Tune_Sections() & RECORD_TUNING)?2u:0u)|
             (tune_legacy?8u:0u)|
-            ((tune_slot && !tune_legacy && !memcmp(tune_view,Tune_Page(tune_slot)->values,sizeof(tune_stage)))?4u:0u);
+            (((Tune_Sections() & RECORD_TUNING) && !tune_legacy && !memcmp(tune_view,Tune_Page(tune_slot)->values,sizeof(tune_stage)))?4u:0u);
     } else if (pos!=635u && ((request>>7)!=tune_snapshot || pos>=TUNE_TOTAL)) return;
     f[0]=request>>7;
     f[1]=254;
     f[2]=request&127u;
-    f[3]=KOITOYUU_APP_VERSION;  /* 应用版本号，Flash 记录版本保持 30100 */
+    f[3]=KOITOYUU_APP_VERSION;  /* 应用版本号，参数页仍使用 45 项布局。 */
     f[4]=tune_flags | ((uint32_t)tune_code<<8) | ((uint32_t)tune_tx<<16);
     f[5]=tune_seq;
     f[6]=TUNE_TOTAL;
@@ -318,7 +380,7 @@ static uint8_t Tune_Dispatch(uint8_t id,float val)
     tune_code=1;
     if (!Moto_ConfirmStopped() || !Tune_Stopped()) return 1;
     if (tx==1) Tune_Apply(tune_stage);
-    else if (!Tune_Save(tune_stage)) {tune_code=4;return 1;}
+    else if (!Tune_Save(tune_stage,NULL)) {tune_code=4;return 1;}
     tune_code=0;
     return 1;
 }

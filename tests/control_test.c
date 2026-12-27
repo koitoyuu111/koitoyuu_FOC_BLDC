@@ -205,6 +205,15 @@ int main(void)
             changes+=S.goal!=prev;
         }
         assert(!S.auto_run && S.phase==5 && changes==6 && S.goal==-355);
+        S.pending=POS_REQ_FF_PAIR;S.request=5;S.ff=.80f;S.test_ff=.88f;changes=0;
+        for(int i=0;i<11000;i++){
+            float prev=S.goal;
+            fake_pos=foc_wrap_2pi(S.ref/POS_DEG_PER_RAD);tick(20);
+            changes+=S.goal!=prev;
+            assert(S.ff==.80f);
+            if(changes==7)assert(s_position.ff_stage==2);
+        }
+        assert(!S.auto_run && !s_position.ff_stage && changes==12 && S.goal==-355);
         Moto_Set_State(moto_Stop);
         assert(!S.auto_run && !S.pending && !S.phase);
     }
