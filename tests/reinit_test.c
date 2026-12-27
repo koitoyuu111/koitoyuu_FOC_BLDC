@@ -12,9 +12,9 @@ static struct {unsigned BDTR, CR1, CCR4, ARR, CNT, ISR, a,b,c;} regs;
 #define ADC1 (&regs)
 static unsigned irq,adc,fail,stop,enabled,start_count,tick;
 static uint8_t g_init_step, g_stop_reason, s_sampling_ready, Stspin_InitResult;
-static uint32_t s_offset_a,s_offset_b,s_offset_c,s_offset_count,s_offset_ready;
+#include "offset_state.inc"
 static uint8_t Moto_SamplingReady(void){return s_sampling_ready;}
-#define CALIB_CNT_MAX 4
+#define OFFSET_SAMPLE_COUNT 4u  /* 模拟时钟下缩短校准窗口，真实 500 拍由 control_test 覆盖 */
 #define ADC_MaxVal 4095
 #define ADCi_2_A 1
 #define CUR_TGT_MAX_A 50

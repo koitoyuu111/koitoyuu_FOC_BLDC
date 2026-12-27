@@ -19,6 +19,9 @@ production += "".join(function(motor, fn) for fn in (
     "static void Moto_StopHardwareChain(", "static uint8_t Moto_StartHardwareChain(",
     "uint8_t Moto_ControlledReinit("))
 with tempfile.TemporaryDirectory() as tmp:
+    # 直接复用被测代码的变量类型和条件编译，避免在桩中维护同名副本。
+    state = current[current.index("static uint32_t s_offset_sum_a"):current.index("static float s_id_feedback_a")]
+    (Path(tmp)/"offset_state.inc").write_text(state, encoding="utf8")
     (Path(tmp)/"startup.inc").write_text(production,encoding="utf8")
     exe=Path(tmp)/"reinit.exe"
     subprocess.run([os.environ.get("CC","gcc"),"-I",tmp,"-std=c11","-O2","-Wall","-Werror",

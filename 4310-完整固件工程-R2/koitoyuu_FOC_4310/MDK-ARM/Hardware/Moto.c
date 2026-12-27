@@ -96,12 +96,11 @@ void ADC1_2_IRQHandler(void)
 }
 
 
-/* 电机初始化 */
-/*==============================================================================
- *
- * 换成 1024 点表 + 线性插值，单次从 200~500 周期降到 12~15 周期。
- *============================================================================*/
+/* 正弦查表使用掩码回绕。表长必须是 2 的幂且与下列离线数据一致。 */
 #if (_MATH_LUT_EN)
+#if _MATH_LUT_N != 1024
+#error "Regenerate the trigonometric table before changing its length"
+#endif
 static const float s_sin_tab[_MATH_LUT_N + 1] =
 {
     0.00000000f, 0.00613588f, 0.01227154f, 0.01840673f, 0.02454123f, 0.03067480f, 0.03680722f, 0.04293826f,
@@ -234,31 +233,29 @@ static const float s_sin_tab[_MATH_LUT_N + 1] =
     -0.04906767f, -0.04293826f, -0.03680722f, -0.03067480f, -0.02454123f, -0.01840673f, -0.01227154f, -0.00613588f,
     -0.00000000f,
 };
-    /* ↑ 1025 个点存在 Flash（const），不占 RAM，也不需要在启动时建表 */
 
-/* @brief 建表。必须在任何 _my_sinf/_my_cosf 调用之前跑（Moto_Init 第一步）。 */
+/* 保留已有初始化接口。正弦表已编入 Flash，不占运行时建表时间。 */
 void _myMath_Init(void)
 {
-    /* 表已经以 const 形式编译进 Flash，运行时不建表。
-     * 保留这个空函数：① Moto_Init() 的调用点不用改
-     * ② 以后若想改回"运行时建表（省 Flash 占 RAM）"，直接换回来。 */
 }
 
-/* @brief 查表正弦（线性插值），约 12~15 周期 */
-float _my_sinf(float x)
+/* 查表前保护浮点转整数。停机仍更新遥测，不能假定每次都经电流环检查。
+ * 常规电角度不需要取余。异常角直接返回原非有限量，避免产生无效索引。 */
+float _my_sinf(float angle_rad)
 {
-    float   u = x * ((float)_MATH_LUT_N / _2PI);
-    int32_t i = (int32_t)u;
-    float   f = u - (float)i;
-
-    if (f < 0.0f)
-    {
-        f += 1.0f;
-        i -= 1;
+    float table_pos, fraction;
+    int32_t index;
+    if (!isfinite(angle_rad)) return angle_rad;
+    table_pos = foc_reduce_angle(angle_rad) * ((float)_MATH_LUT_N / _2PI);
+    index = (int32_t)table_pos;
+    fraction = table_pos - (float)index;
+    if (fraction < 0.0f) {
+        fraction += 1.0f;
+        --index;
     }
-    i &= (_MATH_LUT_N - 1);                 /* 循环到 [0, N) */
-
-    return s_sin_tab[i] + f * (s_sin_tab[i + 1] - s_sin_tab[i]);
+    /* 额外的末点等于第一点，可在最后一个区间直接做线性插值。 */
+    index &= (_MATH_LUT_N - 1);
+    return s_sin_tab[index] + fraction * (s_sin_tab[index + 1] - s_sin_tab[index]);
 }
 
 float _my_cosf(float x)

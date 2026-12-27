@@ -72,6 +72,13 @@ static void tick(unsigned count)
 void SMO_SetParams(float rs,float ls){}
 int main(void)
 {
+    assert(!isfinite(_my_sinf(INFINITY)) && !isfinite(_my_cosf(NAN)));
+    assert(isfinite(_my_sinf(1.0e30f)));
+    for (int i = -4096; i <= 4096; ++i) {
+        const float angle_rad = (float)i * 0.002f;
+        assert(fabsf(_my_sinf(angle_rad) - sinf(angle_rad)) < 0.00001f);
+        assert(fabsf(_my_cosf(angle_rad) - cosf(angle_rad)) < 0.00001f);
+    }
     Moto_Calib_Restart();
     assert(M0_Param.State == moto_Stop && !Moto_CurrentOffsetReady());
     ready = 1;

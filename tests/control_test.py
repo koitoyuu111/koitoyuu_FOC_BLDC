@@ -15,10 +15,14 @@ def main():
     assert "hadc1.Init.EOCSelection = ADC_EOC_SEQ_CONV;" in adc
     assert "ADC1.EOCSelection=ADC_EOC_SEQ_CONV" in (APP / "koitoyuu_FOC_4310.ioc").read_text(encoding="utf-8")
     motor = (HW / "Moto.c").read_text(encoding="utf-8")
-    # Only two HAL-independent functions are needed from the board setup file.
-    functions = []
+    # Extract the real scheduler, stop path and sine LUT without linking HAL startup.
+    lut = motor.index("static const float s_sin_tab")
+    functions = [motor[lut:motor.index("};", lut) + 2]]
     for name in ("ADC1_2_IRQHandler", "Moto_Set_State"):
         start = motor.index("void " + name + "(")
+        functions.append(motor[start:motor.index("\n}", start) + 2])
+    for name in ("_my_sinf", "_my_cosf"):
+        start = motor.index("float " + name + "(")
         functions.append(motor[start:motor.index("\n}", start) + 2])
     with TemporaryDirectory() as tmpdir:
         tmp = Path(tmpdir)

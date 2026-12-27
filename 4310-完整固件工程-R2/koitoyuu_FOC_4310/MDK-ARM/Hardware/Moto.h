@@ -220,8 +220,8 @@ typedef struct {
 struct Moto_Param
 {
     /**** 状态 ****/
-    __IO enum Moto_State  State;
-    __IO enum Moto_Mode   Mode;
+    __IO enum Moto_State  State;  /* 运行许可：停止、零偏校准或启动 */
+    __IO enum Moto_Mode   Mode;   /* 启动后调度的算法，选择模式本身不使能 */
 
     /**** 电机参数 ****/
     __IO float pos_acc;     /* 轨迹加速度上限 RPM/s，符号由规划器决定 */
@@ -304,8 +304,8 @@ struct Moto_Param
 
 
     __IO uint16_t cog_permille, cog_delay_us; /* 仅停机可改，存于 RAM */
-    __IO int32_t cog_friction_ua;
-    __IO uint8_t cog_friction_valid;
+    __IO int32_t cog_friction_ua;    /* 双向标定摩擦半差统计值，单位 µA */
+    __IO uint8_t cog_friction_valid; /* 本次标定已获得半差统计 */
     __IO uint8_t  cog_en;           /* 1 = 齿槽前馈开 */
     __IO uint8_t  cog_cal;          /* 1 = 齿槽标定中（此时不加补偿） */
     __IO float    cog_hold_iq;      /* 标定期间 Iq 下限 A（0 = 不垫底） */
@@ -315,7 +315,7 @@ struct Moto_Param
 
     /**** 电流采样缓存（只 A/B 两相，C 相算出）****/
     __IO float    ADC_offet_Ia;     /* 电流零点（ADC 码值，可为小数） */
-    __IO float    ADC_offet_Ib;
+    __IO float    ADC_offet_Ib;     /* B 相零偏原码，与 A 相同一批次更新 */
     __IO float    ADC_offet_Ic;     /* C 相零点（直采时用） */
     uint32_t      ADC_raw_Ia;       /* 最近一次原始码值 */
     uint32_t      ADC_raw_Ib;
@@ -350,7 +350,11 @@ extern struct Moto_Param M0_Param;
 extern volatile uint32_t g_adc_sequences;
 extern volatile uint8_t g_init_step;
 uint32_t Moto_HardwareFlags(void);
-extern volatile uint8_t g_stop_reason;  /* 最后一次停机来源 0=没停过 1=0x02 2=0xFF 3=保存/擦除 4=切模式 5=标定流程 6=零点校准 7=兜底 8=反馈或控制数值无效 9=电流零偏无效 10=初始化失败 11=跟随超限 12=堵转 13=定位超时 14=位置边界或反馈条件改变 */
+/* 最近一次停机来源。数值由上位机直接解释，不能随枚举重排而改变。
+ * 0 无，1 主动停止，2 急停，3 写入或擦除，4 切模式，5 标定，6 零偏校准。
+ * 7 兜底，8 反馈或控制数值无效，9 零偏无效，10 初始化失败。
+ * 11～14 对应 MotoPositionPhase 的跟随超限、堵转、定位超时和条件异常。 */
+extern volatile uint8_t g_stop_reason;
 
 extern uint8_t g_enc_dir_lock;  /* 编码器方向锁定 0=自动 1=手动（0x5F 设） */
 
