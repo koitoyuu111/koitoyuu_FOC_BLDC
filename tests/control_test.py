@@ -21,6 +21,12 @@ def main():
     for name in ("ADC1_2_IRQHandler", "Moto_Set_State", "Moto_Set_Mode"):
         start = motor.index("void " + name + "(")
         functions.append(motor[start:motor.index("\n}", start) + 2])
+    # 直接引用生产组帧分支，独立检查接管前后的槽位、单位和故障占位。
+    start = motor.index("static uint8_t Moto_SmoStage(")
+    functions.append(motor[start:motor.index("\n}", start) + 2])
+    start = motor.index("case VOFA_GRP_SL:")
+    functions.append("static void read_smo(float *ch){ float rpm_dir=g_enc.rpm*M0_Param.enc_dir; "
+                     "switch (VOFA_GRP_SL) {" + motor[start:motor.index("break;", start)] + "break; }}}")
     for name in ("_my_sinf", "_my_cosf"):
         start = motor.index("float " + name + "(")
         functions.append(motor[start:motor.index("\n}", start) + 2])

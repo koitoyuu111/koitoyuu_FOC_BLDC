@@ -144,7 +144,7 @@
 #define VOFA_GRP_CUR            (2u)    /* 电流环整定：Id/Iq/Id_tgt/Iq_tgt/Ud/Uq/|U|/Kp/Ki/三相电流 */
 #define VOFA_GRP_SPD            (3u)    /* 速度环整定：目标/实测/spd_ref/Iq_tgt/Iq/积分/Kp/Ki/|U|/限幅/使能/低通 */
 #define VOFA_GRP_POS            (4u)    /* 位置环整定：目标/斜坡/实测角/误差/速度目标/实测转速/Iq/|U|/Kp/限速/模式/状态 */
-#define VOFA_GRP_SL             (5u)    /* IF→SMO 无感速度环：修正观测角/wt/角差或转速差/n̂/实测/E_mag/pll_err/鉴相统计/重捕获/对齐量/速度参考/满足率 */
+#define VOFA_GRP_SL             (5u)    /* IF→SMO 无感速度环：观测电角/编码器电角/电角差/估速/实速/E_mag/阶段/鉴相统计/重捕获/对齐量/速度参考/满足率 */
 #define VOFA_GRP_CALIB          (6u)    /* 校准模式：theta_off/enc_dir/有效/结果/机械角/命令角/角差/Id/Iq/Kp/模式/状态 */
 #define VOFA_GRP_COG            (7u)    /* 齿槽标定：状态/坏bin/实时电流/峰值/补偿/bin/已采/表项/角误差/转速/Iq/垫底 */
 #define VOFA_GRP_MIT            (12u)   /* MIT 机械轴阻抗、参考力矩与电流 */

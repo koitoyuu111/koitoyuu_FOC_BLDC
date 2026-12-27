@@ -2,7 +2,7 @@
 #define __VOFA_H_
 
 /* 统一调参、编码器、位置诊断与交付版本，独立于 Flash 记录格式。 */
-#define KOITOYUU_APP_VERSION 30700u
+#define KOITOYUU_APP_VERSION 30800u
 
 /* vofa.h  命令号、运行状态与收发入口。
  * VOFA_Init 注册端口，采样中断通过 VOFA_NeedFrame 判断是否组帧，主循环 VOFA_Poll 处理命令和发送。 */

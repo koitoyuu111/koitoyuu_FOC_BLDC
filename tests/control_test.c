@@ -43,7 +43,8 @@ uint8_t Moto_SamplingReady(void) { return ready; }
 uint8_t Enc_IsHealthy(void) { return healthy; }
 void Enc_MechFiltered_Reset(void) {}
 void Enc_Update(void) { samples++; }
-float Enc_Theta(float a, float b, float c) { return 0.0f; }
+static float encoder_electrical;
+float Enc_Theta(float a, float b, float c) { return encoder_electrical; }
 void Calib_ThetaAccum(void) {}
 void Calib_EncDirCheck(void) {}
 uint8_t Calib_AutoBusy(void) { return 0; }
@@ -161,6 +162,26 @@ static void test_sensorless(void)
     assert(!SMO.n_rpm && !SMO.pll_integ && !SMO.pll_err);
     SMO.lock_quality=.5f;s_reacq_div=5;SMO_Reset();
     assert(!SMO.lock_quality && !s_reacq_div);
+    float ch[12];
+    sl_start(SL_Speed_Mode, 200);
+    encoder_electrical = _2PI-.01f;
+    M0_Param.calib_ok=healthy=1;
+    SMO.theta_e=.21f;M0_Param.smo_zero_off=.2f;
+    M0_Param.wt=2.5f;g_sl_align_off=.4f;
+    read_smo(ch);
+    assert(ch[6]==51 && ch[1]==encoder_electrical && fabsf(ch[2]-.02f)<1e-5f);
+    M0_Param.cur_ang_src=CUR_ANG_SMO;M0_Param.wt=.01f;
+    encoder_electrical=.16f;SMO.n_rpm=200;g_enc.rpm=180;
+    read_smo(ch);
+    assert(ch[6]==52 && ch[1]==encoder_electrical && fabsf(ch[2]+.15f)<1e-5f);
+    assert(ch[3]==200 && ch[4]==180 && ch[9]==.4f);
+    healthy=0;read_smo(ch);assert(ch[1]==-1 && ch[2]==-4);
+    healthy=1;M0_Param.calib_ok=0;read_smo(ch);assert(ch[1]==-1 && ch[2]==-4);
+    M0_Param.calib_ok=1;M0_Param.smo_en=0;read_smo(ch);
+    assert(ch[6]==54 && ch[1]==encoder_electrical && ch[2]==-4);
+    Moto_Set_State(moto_Stop);
+    read_smo(ch);assert(ch[6]==50 && ch[2]==-4);
+    puts("PASS group 5 independent encoder electrical angle, wrap, phase and invalid data");
     puts("PASS I/F to SMO: both entries, directions, window, PWM continuity, guards, loss, zero and reset");
 }
 int main(void)

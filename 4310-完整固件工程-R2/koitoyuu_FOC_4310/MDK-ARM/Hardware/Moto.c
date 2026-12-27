@@ -689,6 +689,31 @@ void Moto_upDate(struct Moto_Param* moto)
  * 给 VOFA 上位的 12 个通道（VOFA_CH_NUM，按 0x31 分组切换内容）
  * VOFA 上位机里也要把"通道数"改成 12，否则帧长对不上（52 字节/帧）
  *============================================================================*/
+/***********************************************************
+ * 函数名  Moto_SmoStage()
+ * @brief  标识组 5 当前控制路径，供上位机分段评估滑模观测效果
+ * @return 50 停机或校零，51 强拖，52 观测角接管，53 编码器角对照，
+ *         54 观测关闭，55 其他运行模式。编号避开旧版 CH6 鉴相电压范围。
+ * @note   接管只表示控制器已选用观测角，不保证估计误差满足要求。
+ ***********************************************************/
+static uint8_t Moto_SmoStage(void)
+{
+    if (M0_Param.State != moto_Start) { return 50u; }
+    if (!M0_Param.smo_en) { return 54u; }
+    if (M0_Param.Mode == IF_Mode || M0_Param.Mode == SL_Speed_Mode)
+    {
+        if (M0_Param.cur_ang_src == CUR_ANG_SMO) { return 52u; }
+        if (M0_Param.cur_ang_src == CUR_ANG_OL) { return 51u; }
+    }
+    if (M0_Param.cur_ang_src == CUR_ANG_ENC &&
+        (M0_Param.Mode == Current_Mode || M0_Param.Mode == Speed_Mode ||
+         M0_Param.Mode == Position_Mode || M0_Param.Mode == MIT_Mode))
+    {
+        return 53u;
+    }
+    return 55u;
+}
+
 /* 组装当前 VOFA 分组的 12 路浮点快照（供 ISR 正常波形与主循环独立心跳共用） */
 /* 函数名  Moto_VOFA_BuildFrame()    功能  按组号填充 CH0～CH11 */
 void Moto_VOFA_BuildFrame(float *ch)
@@ -784,22 +809,27 @@ void Moto_VOFA_BuildFrame(float *ch)
 
     /* ── 组5：IF→SMO 无感速度环 ── */
     case VOFA_GRP_SL:
-        ch[0]  = foc_wrap_2pi(SMO.theta_e - M0_Param.smo_zero_off - g_sl_align_off);
-        ch[1]  = M0_Param.wt;               /* 实际拿去 Park 的电角度 */
-        /* CH2 随角度源变更单位。切入 SMO 后为转速差（rpm），切入前为电角差（rad）。 */
-        ch[2]  = (M0_Param.cur_ang_src == CUR_ANG_SMO)
-               ? (SMO.n_rpm - rpm_dir)
-               : foc_wrap_pi(SMO.theta_e - M0_Param.smo_zero_off - g_sl_align_off - M0_Param.wt);
+    {
+        const uint8_t stage = Moto_SmoStage();
+        const uint8_t valid = (uint8_t)(M0_Param.calib_ok && Enc_IsHealthy());
+        /* 观测角扣除静态零偏。交接对齐量仅作用于换相角，不能混入观测精度测量。
+         * 始终从本拍编码器原码独立计算电角，禁止用闭环后的 Park 角作参考。
+         * 无效值使用范围外有限数，避免 JustFloat 的非数值帧尾歧义。 */
+        ch[0]  = foc_wrap_2pi(SMO.theta_e - M0_Param.smo_zero_off);
+        ch[1]  = valid ? Moto_EncTheta() : -1.0f;
+        ch[2]  = (valid && stage >= 51u && stage <= 53u)
+               ? foc_wrap_pi(ch[0] - ch[1]) : -4.0f;
         ch[3]  = SMO.n_rpm;                 /* 观测转速 n̂ */
         ch[4]  = rpm_dir;                   /* 编码器实测 */
         ch[5]  = SMO.E_mag;                 /* 反电势幅值 V */
-        ch[6]  = SMO.pll_err;               /* PLL 相位误差 */
+        ch[6]  = (float)stage;              /* 控制路径，见 Moto_SmoStage() */
         ch[7]  = SMO.lock_quality;          /* 滤波后的归一化鉴相误差 */
         ch[8]  = (float)SMO.reacq_cnt;      /* 重捕获计数，供外层组合判据使用 */
         ch[9]  = g_sl_align_off;            /* 切换瞬间的相位对齐量 rad */
         ch[10] = g_sl_spd_ref;              /* 速度斜坡当前值 rpm */
         ch[11] = g_sl_auto_dbg;             /* 窗口满足率 0～100%，不可用时为 −1 */
         break;
+    }
 
     /* ── 组6：校准模式（电角度零点 + 方向）── */
     case VOFA_GRP_CALIB:
