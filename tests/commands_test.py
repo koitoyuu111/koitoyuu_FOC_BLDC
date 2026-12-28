@@ -23,7 +23,7 @@ def main():
         print(out, end="")
         line = next(x for x in out.splitlines() if x.startswith("@4310,1,254,"))
         words = list(map(int, line.split(",")[1:]))
-        assert words[:7] == [1, 254, 0, 30900, 1, 0, 45]
+        assert words[:7] == [1, 254, 0, 30901, 1, 0, 45]
         assert zlib.crc32(struct.pack("<12I", *words[:-1])) == words[-1]
         assert words[7] == 0x40a00000
         trace = [list(map(int,l.split(",")[1:])) for l in out.splitlines() if l.startswith("@4310,1,253,")]

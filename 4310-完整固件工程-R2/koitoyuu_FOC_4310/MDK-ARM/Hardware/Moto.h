@@ -65,10 +65,16 @@
 #define CUR_TGT_MAX_A           (1.5f)                      /* Id/Iq 目标限幅 A（S=1.0V/A 正半轴仅到 1.65A） */
 
 
+/* 固定 10 V 滑模增益按 14 极对、磁链 0.01033 Wb 留出余量，约束 I/F 和无感转速指令。 */
+#define SL_TARGET_MAX_RPM       (600.0f)
+#define SL_RETURN_N             MOTO_TICKS_MS(MOTO_CURRENT_HZ, 100u)
+#define SL_RELEASE_N            MOTO_TICKS_MS(MOTO_CURRENT_HZ, 40u)
+#define SL_REST_N               MOTO_TICKS_MS(MOTO_CURRENT_HZ, 100u)
+#define SL_REST_TIMEOUT_N       MOTO_TICKS_MS(MOTO_CURRENT_HZ, 2000u)
 #define SL_CLOSE_N_MIN          (150.0f)    /* rpm，观测转速低于此不切入 */
 #define SL_CLOSE_E_MIN          (0.80f)     /* V，反电势幅值门槛 */
 #define SL_LOST_E_V             (0.50f)     /* V，运行中 |E| 低于此判失锁（≈33rpm） */
-#define SL_LOST_REACQ           (3u)        /* 次，PLL 重捕获计数 ≥ 此判失锁 */
+#define SL_LOST_REACQ           (3u)        /* 次，100 ms 内达到此次数立即判失锁 */
 #define SL_ENC_XCHECK_EN        (0)         /* 编码器交叉校验开关，无感本体不需要 */
 #define SL_LOST_DN_RPM          (400.0f)    /* rpm，|n̂ − n_real| 超此判跑飞（仅 XCHECK 开时有效） */
 #define SL_LOST_N               MOTO_TICKS_MS(MOTO_CURRENT_HZ, 100u)  /* 连续失锁确认 */
@@ -316,8 +322,8 @@ struct Moto_Param
     __IO float    spd_ref;          /* 速度环实际用的目标 rpm（用户目标或角度环输出） */
     __IO uint8_t  ang_on;           /* 1 = 本拍角度环生效 */
     __IO uint8_t  smo_en;           /* 1 = 更新 SMO 与 PLL，是否接管由 cur_ang_src 决定 */
-    __IO float    smo_zero_off;     /* SMO 零偏 θ̂−wt 均值 rad */
-    __IO float    smo_cal_sum;      /* 零偏校准累加器 */
+    __IO float    smo_zero_off;     /* SMO 观测角减编码器电角的圆周均值 rad */
+    __IO float    smo_cal_sum;      /* 零偏校准角差的正弦累加值 */
     __IO uint16_t smo_cal_cnt;      /* 零偏校准计数 */
     __IO uint8_t  smo_cal_on;       /* 零偏校准进行中 */
 

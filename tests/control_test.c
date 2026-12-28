@@ -10,7 +10,7 @@
 #define __get_IPSR() 0u
 #define __get_PRIMASK() 0u
 static struct { uint32_t CCR1, CCR2, CCR3, SR; } timer;
-static struct { uint32_t ISR, JDR1; } master, slave;
+static struct { uint32_t ISR, JDR1, JDR2; } master, slave;
 static struct { uint32_t BSRR, BRR; } probe;
 #define TIM1 (&timer)
 #define TIM_SR_UIF 1u
@@ -61,7 +61,7 @@ float Enc_MechRadDir(float d) { return 1.0f; }
 static float fake_pos=1;
 float Enc_MechFiltered(float t, float d,float offset) { return fake_pos-offset; }
 
-void Moto_Identify_Step(void) {}
+#include "Moto_Identify.c"
 
 uint32_t HAL_GetTick(void)
 {
@@ -105,6 +105,136 @@ static void sl_start(enum Moto_Mode mode, float rpm)
     Moto_Set_State(moto_Start);
 }
 
+/* 以正交反电势触发真实 SMO_Update，不能只向计数器写入阈值。 */
+static void test_smo_protection(void)
+{
+    SMO_Init();
+    smo_reacq_window(1);
+    for(unsigned i=1;i<SMO_REACQ_WINDOW_N;i++)smo_reacq_window(0);
+    assert(SMO.reacq_cnt==1);
+    smo_reacq_window(1);
+    assert(SMO.reacq_cnt==1);
+    sl_start(SL_Speed_Mode,200);
+    for(unsigned i=0;i<SL_AUTO_UP_N+SL_BLEND_N;i++)sl_tick(200,3);
+    assert(Moto_SL_Stage()==65);
+    SMO_Reset();
+    unsigned n=0;
+    while(++n<SMO_REACQ_WINDOW_N && SMO.reacq_cnt<3){
+        float ex=5*cosf(SMO.theta_pll),ey=5*sinf(SMO.theta_pll);
+        SMO.E_alpha=ex;SMO.E_beta=ey;
+        SMO.i_alpha_hat=ex*s_smo_phi_eff/SMO_KS_FIXED;
+        SMO.i_beta_hat=ey*s_smo_phi_eff/SMO_KS_FIXED;
+        SMO_Update(0,0,0,0,1.f/20000);
+    }
+    assert(SMO.reacq_cnt==3);
+    Moto_SL_Speed_Loop();
+    assert(Moto_SL_Stage()==71 && M0_Param.State==moto_Stop && VOFA_CalibResult==36);
+    printf("PASS PLL three real reacquisitions by tick %u, rolling expiry, stop 71\n",n-1);
+}
+
+static void test_sl_exit(void)
+{
+    g_enc.en=healthy=1;g_enc.missed=0;
+    for(int dir=-1;dir<=1;dir+=2){
+        sl_start(SL_Speed_Mode,dir*200);
+        for(unsigned k=0;k<SL_AUTO_UP_N+SL_BLEND_N;k++)sl_tick(dir*200,3);
+        assert(Moto_SL_Stage()==65);
+        M0_Param.if_target_rpm=M0_Param.spd_target_rpm=dir*100;
+        for(unsigned k=1;k<SL_AUTO_DN_N;k++)sl_tick(dir*100,1.5f);
+        float prev=M0_Param.iq_applied_ref;
+        for(unsigned k=0;k<SL_RETURN_N;k++){
+            sl_tick(dir*100,1.5f);
+            assert(fabsf(M0_Param.iq_applied_ref-prev)<.002f);
+            prev=M0_Param.iq_applied_ref;
+            if(k+1<SL_RETURN_N)assert(Moto_SL_Stage()==67 && !Moto_SL_Engage());
+        }
+        assert(fabsf(prev-dir*.45f)<.001f && M0_Param.ol_w*dir>0);
+        M0_Param.if_target_rpm=-dir*200;
+        sl_tick(dir*100,1.5f);
+        assert(Moto_SL_Stage()==68 && M0_Param.iq_applied_ref*dir>0);
+        M0_Param.ol_w=0;
+        g_enc.rpm=30;
+        for(unsigned k=0;k<SL_RELEASE_N;k++)sl_tick(0,0);
+        assert(Moto_SL_Stage()==70 && !M0_Param.iq_applied_ref);
+        for(unsigned k=0;k<SL_REST_N;k++)sl_tick(0,0);
+        assert(Moto_SL_Stage()==70);
+        g_enc.rpm=0;
+        for(unsigned k=0;k<SL_REST_N;k++)sl_tick(0,0);
+        assert(Moto_SL_Stage()==61 && M0_Param.if_target_rpm==-dir*200);
+        Moto_Set_State(moto_Stop);
+    }
+    sl_start(IF_Mode,200);M0_Param.sl_auto_en=0;
+    for(unsigned k=0;k<20;k++)sl_tick(200,3);
+    M0_Param.if_target_rpm=-200;
+    for(unsigned k=0;k<10;k++){sl_tick(200,3);assert(M0_Param.iq_applied_ref>0);}
+    M0_Param.ol_w=0;g_enc.missed=1;
+    for(unsigned k=0;k<SL_RELEASE_N+SL_REST_TIMEOUT_N;k++)sl_tick(0,0);
+    assert(Moto_SL_Stage()==76 && M0_Param.State==moto_Stop);
+    g_enc.missed=0;
+    sl_start(SL_Speed_Mode,200);
+    for(unsigned k=0;k<SL_AUTO_UP_N+SL_BLEND_N;k++)sl_tick(200,3);
+    M0_Param.sl_auto_en=0;
+    M0_Param.if_target_rpm=M0_Param.spd_target_rpm=-200;
+    for(unsigned k=0;k<11000;k++)sl_tick(fmaxf(100,200-.01f*k),1.5f);
+    assert(Moto_SL_Stage()==67 || Moto_SL_Stage()==68);
+    assert(M0_Param.ol_w>0 && M0_Param.Iq_tgt>0);
+    Moto_Set_State(moto_Stop);
+    sl_start(SL_Speed_Mode,200);
+    for(unsigned k=0;k<SL_AUTO_UP_N+SL_BLEND_N;k++)sl_tick(200,3);
+    M0_Param.if_target_rpm=M0_Param.spd_target_rpm=0;
+    for(unsigned k=0;k<SL_REST_TIMEOUT_N+10000 && M0_Param.State==moto_Start;k++)sl_tick(200,3);
+    assert(Moto_SL_Stage()==75 && M0_Param.State==moto_Stop);
+    puts("PASS +/- smooth handback, reversal, unload, standstill and stale encoder timeout");
+}
+
+static void test_bias_idn(void)
+{
+    Moto_Set_Mode(Speed_Mode);M0_Param.calib_ok=1;healthy=1;M0_Param.smo_en=1;
+    g_enc.rpm=0;g_enc.raw=0;g_enc.missed=0;M0_Param.theta_off=0;M0_Param.enc_dir=1;
+    M0_Param.Id=M0_Param.Iq=0;M0_Param.cog_en=0;
+    Moto_Set_State(moto_Start);
+    M0_Param.smo_zero_off=.08f;M0_Param.smo_cal_on=1;
+    SMO_Init();SMO.theta_e=1.25f;
+    Cur_CollectBias();
+    assert(!M0_Param.smo_cal_on && VOFA_CalibResult==44 && M0_Param.smo_zero_off==.08f);
+    for(int dir=-1;dir<=1;dir+=2){
+        M0_Param.smo_cal_on=1;M0_Param.smo_cal_cnt=0;
+        SMO.E_mag=3;SMO.n_rpm=g_enc.rpm=dir*200;
+        for(unsigned k=0;k<SMO_BIAS_TICKS;k++){
+            SMO.theta_e=(k&1?179.f:181.f)*_PI/180;
+            Cur_CollectBias();
+        }
+        assert(VOFA_CalibResult==45 && fabsf(fabsf(M0_Param.smo_zero_off)-_PI)<.001f);
+    }
+    M0_Param.smo_cal_on=1;M0_Param.smo_cal_cnt=0;
+    Cur_CollectBias();g_enc.missed=1;Cur_CollectBias();g_enc.missed=0;
+    assert(VOFA_CalibResult==44 && fabsf(fabsf(M0_Param.smo_zero_off)-_PI)<.001f);
+    Moto_Set_State(moto_Stop);g_enc.rpm=0;
+    ADC1->JDR2=1420;M0_Param.Ialpha=M0_Param.Ibeta=0;
+    M0_Param.Rs=5.23f;M0_Param.Ls=.002f;M0_Param.cur_ki=1.314f;SMO_Init();
+    Moto_Identify_Start();
+    st=IDN_RES;flag=5;cavg[0]=.20f;cavg[1]=.35f;vset[0]=1;vset[1]=1.9f;
+    Moto_Identify_Step();
+    assert(st==IDN_IND && fabsf(rs-6)<.001f);
+    Moto_Identify_Abort();
+    assert(M0_Param.Rs==5.23f && M0_Param.cur_ki==1.314f && SMO.Rs==5.23f);
+    for(int trial=0;trial<4;trial++){
+        Moto_Identify_Start();st=IDN_ENC;vset[1]=1.9f;rs=6;ls=.003f;
+        for(int pose=0;pose<4 && M0_Param.State==moto_Start;pose++){
+            g_enc.raw=(pose&1)?100:(trial==0?101:37549);
+            if(trial==1 && pose==3)g_enc.raw=8000;
+            if(trial==2 && pose==3)g_enc.missed=1;
+            if(pose&1)ud=1.9f;else uq=1.9f;
+            for(int k=0;k<2000 && M0_Param.State==moto_Start;k++)Moto_Identify_Step();
+        }
+        g_enc.missed=0;
+        if(trial<3)assert(VOFA_CalibResult==13 && M0_Param.Rs==5.23f && M0_Param.theta_off==0 && M0_Param.calib_ok);
+        else assert(M0_Param.State==moto_Stop && VOFA_CalibResult==11 && M0_Param.Rs==6 && SMO.Rs==6 && SMO.Ls==ls && M0_Param.enc_dir==1);
+    }
+    Moto_Set_State(moto_Stop);
+    puts("PASS circular bias, stale frame, IDN abort, one-count motion, second round and synchronized commit");
+}
+
 /* 用录波中的约 82° 初始夹角，检查整个过渡及保护。外设反馈由试验注入。 */
 static void test_handoff(void)
 {
@@ -139,12 +269,12 @@ static void test_handoff(void)
         for(unsigned i=1;i<SL_AUTO_DN_N;i++)sl_tick(sign*100,1.5f);
         assert(Moto_SL_Stage()==65);
         sl_tick(sign*100,1.5f);
-        assert(Moto_SL_Stage()==66 && VOFA_CalibResult==40 && M0_Param.State==moto_Stop);
+        assert(Moto_SL_Stage()==74 && VOFA_CalibResult==40 && M0_Param.State==moto_Stop);
     }
     sl_start(IF_Mode,200);
     for(unsigned i=0;i<SL_AUTO_UP_N;i++)sl_tick(200,3);
     for(unsigned i=0;i<SL_TIMEOUT_N;i++)sl_tick(200,.7f);
-    assert(Moto_SL_Stage()==66 && VOFA_CalibResult==41);
+    assert(Moto_SL_Stage()==75 && VOFA_CalibResult==41);
     puts("PASS group 13, +/-82 deg handoff, projected current, PI takeover, timeout and underspeed");
 }
 
@@ -195,7 +325,7 @@ static void test_sensorless(void)
     assert(M0_Param.cur_ang_src==CUR_ANG_SMO && g_sl_spd_ref>170 && g_sl_spd_ref<190);
     sl_tick(100,1.5f);
     assert(M0_Param.cur_ang_src==CUR_ANG_OL && M0_Param.State==moto_Start);
-    assert(!M0_Param.if_target_rpm && !M0_Param.Iq_tgt && VOFA_CalibResult==39);
+    assert(!M0_Param.if_target_rpm && Moto_SL_Stage()==69 && VOFA_CalibResult==39);
     assert(M0_Param.ol_stage==OL_RUN && M0_Param.ol_w>0);
     Moto_Set_State(moto_Stop);
 
@@ -205,8 +335,8 @@ static void test_sensorless(void)
     s_stop_cnt=SMO_STOP_N-1;
     SMO_Update(0,0,0,0,1.0f/Cur_Loop_Fre);
     assert(!SMO.n_rpm && !SMO.pll_integ && !SMO.pll_err);
-    SMO.lock_quality=.5f;s_reacq_div=5;SMO_Reset();
-    assert(!SMO.lock_quality && !s_reacq_div);
+    SMO.lock_quality=.5f;s_reacq_left[0]=5;SMO_Reset();
+    assert(!SMO.lock_quality && !s_reacq_left[0]);
     float ch[12];
     sl_start(SL_Speed_Mode, 200);
     M0_Param.theta_off=-.01f;
@@ -454,6 +584,9 @@ int main(void)
 
     test_handoff();
     test_sensorless();
+    test_smo_protection();
+    test_sl_exit();
+    test_bias_idn();
     ADC1->JDR1 = 0;
     Moto_Calib_Restart();
     tick(1);

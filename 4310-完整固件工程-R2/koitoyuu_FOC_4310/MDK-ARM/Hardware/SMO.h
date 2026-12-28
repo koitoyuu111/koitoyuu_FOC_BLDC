@@ -22,7 +22,7 @@
 /* 停机复位：E 低于此幅值持续 N 拍 → 清 PLL 积分与 ω̂ */
 #define SMO_STOP_E_V            (0.05f)     /* V ≈3 rpm 反电势 */
 #define SMO_STOP_N              MOTO_TICKS_MS(MOTO_CURRENT_HZ, 200u)
-#define SMO_REACQ_DECAY_N       MOTO_TICKS_MS(MOTO_CURRENT_HZ, 10u)
+#define SMO_REACQ_WINDOW_N      MOTO_TICKS_MS(MOTO_CURRENT_HZ, 100u)
 
 /* 电机参数（与 Moto.h 第五节保持一致） */
 #define SMO_RS_DEF              (5.23f)     /* 相电阻 Ω */
@@ -89,7 +89,7 @@ typedef struct
 
     float lock_quality;     /* 归一化鉴相误差的滤波量，供诊断和重捕获使用。 */
 
-    uint16_t reacq_cnt;     /* 重捕获时递增，每 10 ms 尝试减 1。外层与 SL_LOST_REACQ 比较。 */
+    uint16_t reacq_cnt;     /* 最近 100 ms 内的重捕获次数，饱和为 3。 */
 
     float pll_err;          /* PLL 相位误差 ε（已乘 dir） */
     float theta_pll;        /* 补偿前的 PLL 角度 */

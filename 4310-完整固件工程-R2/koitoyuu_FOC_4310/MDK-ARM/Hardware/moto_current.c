@@ -28,6 +28,8 @@
  *   Cur_ApplyDamping()               平滑有感手动电流模式的阶跃给定
  *   Cur_FeedForward()                向两轴 PI 输出叠加解耦与反电势前馈
  *   Cur_LimitVoltage()               限制总电压矢量并反算两轴积分修正
+ *   Moto_BiasReady()                 检查原码、转速、反电势及锁相质量
+ *   Cur_CollectBias()                统计连续稳速样本的圆周均值
  *   Cur_UpdateObserver()             以先前电压与本拍电流推进滑模观测器
  *   Moto_CurrentOffsetReady()        检查采样链和电流零偏是否都已就绪
  *   OffsetInRange()                  检查零点两侧的 ADC 余量能否覆盖设定电流
@@ -325,7 +327,7 @@ static void Cur_SelectAngle(float dt_s)
 
         if ((M0_Param.Mode == IF_Mode) || (M0_Param.Mode == SL_Speed_Mode))
         {
-            const float target_rad_s = _2PI * (M0_Param.if_target_rpm * M0_Param.Pole / 60.0f);
+            const float target_rad_s = _2PI * (Moto_SL_OpenTarget() * M0_Param.Pole / 60.0f);
 #if (IF_RAMP_BYPASS_IF != 0u)
             /* 阶跃模式——dw_step 给得比目标本身还大，一拍就到。
              * ALIGN 段不受影响（它自己把 ol_w 钉 0），转子初定位照旧。 */
@@ -497,6 +499,73 @@ static void Cur_LimitVoltage(float voltage_limit_v)
 }
 
 /***********************************************************
+ * 函数名  Moto_BiasReady()
+ * @brief  检查 0x5C 校准是否有独立的编码器原始样本和同向有效观测
+ * @return 1 表示可采样。外推、低速、试验扰动或近期重捕获均拒绝。
+ ***********************************************************/
+uint8_t Moto_BiasReady(void)
+{
+    const float rpm = g_enc.rpm * M0_Param.enc_dir;
+    return (uint8_t)(M0_Param.State == moto_Start && M0_Param.smo_en && M0_Param.calib_ok &&
+        M0_Param.cur_ang_src == CUR_ANG_ENC && Enc_IsHealthy() && !g_enc.missed &&
+        (M0_Param.Mode == Current_Mode || M0_Param.Mode == Speed_Mode || M0_Param.Mode == Position_Mode) &&
+        !M0_Param.cog_cal && !M0_Param.sweep_tick && !M0_Param.cog_test_ticks &&
+        isfinite(SMO.theta_e) && isfinite(SMO.E_mag) && SMO.E_mag >= SL_AUTO_UP_E &&
+        fabsf(rpm) >= SL_CLOSE_N_MIN && fabsf(rpm) <= SL_TARGET_MAX_RPM &&
+        fabsf(SMO.n_rpm - rpm) <= 0.25f * fabsf(rpm) &&
+        SMO.lock_quality >= 0.0f && SMO.lock_quality < SMO_REACQ_SIN_TH && !SMO.reacq_cnt);
+}
+
+/***********************************************************
+ * 函数名  Cur_CollectBias()
+ * @brief  用组 5 同拍原码电角计算观测偏置，跨 ±π 时仍按圆周均值处理
+ * @note   每 100 ms 比较平均转速，漂移超过首窗 5% 或集中度不足 0.95 则舍弃整轮。
+ *         失效不覆盖原值。43 采集中、44 拒绝或中断、45 成功，结果只保存在 RAM。
+ ***********************************************************/
+static void Cur_CollectBias(void)
+{
+    static float cos_sum, first_rpm, block_sum;
+    static uint16_t block_ticks;
+    const uint16_t block_n = MOTO_TICKS_MS(MOTO_CURRENT_HZ, 100u);
+    const float rpm = g_enc.rpm * M0_Param.enc_dir;
+    float error_rad;
+    if (!Moto_BiasReady() || Vofa_ProtoStopPending()) { goto reject; }
+    if (!M0_Param.smo_cal_cnt)
+    {
+        block_ticks = 0u;
+        block_sum = cos_sum = M0_Param.smo_cal_sum = 0.0f;
+        first_rpm = rpm;
+    }
+    if (fabsf(rpm - first_rpm) > 0.20f * fabsf(first_rpm)) { goto reject; }
+    block_sum += rpm;
+    if (++block_ticks == block_n)
+    {
+        const float mean = block_sum / (float)block_n;
+        if (M0_Param.smo_cal_cnt < block_n) { first_rpm = mean; }
+        if (fabsf(mean - first_rpm) > 0.05f * fabsf(first_rpm)) { goto reject; }
+        block_ticks = 0u;
+        block_sum = 0.0f;
+    }
+    error_rad = SMO.theta_e - Moto_EncTheta();
+    if (!isfinite(error_rad)) { goto reject; }
+    M0_Param.smo_cal_sum += _mysin(error_rad);
+    cos_sum += _mycos(error_rad);
+    if (++M0_Param.smo_cal_cnt < SMO_BIAS_TICKS) { return; }
+    {
+        const float sn = M0_Param.smo_cal_sum / (float)SMO_BIAS_TICKS;
+        const float cs = cos_sum / (float)SMO_BIAS_TICKS;
+        if (!(sn * sn + cs * cs >= 0.95f * 0.95f)) { goto reject; }
+        M0_Param.smo_zero_off = atan2f(sn, cs);
+    }
+    VOFA_CalibResult = 45u;
+    M0_Param.smo_cal_on = 0u;
+    return;
+reject:
+    M0_Param.smo_cal_on = 0u;
+    VOFA_CalibResult = 44u;
+}
+
+/***********************************************************
  * 函数名  Cur_UpdateObserver()
  * @brief  以先前电压与本拍电流推进滑模观测器
  * @param  dt_s 为电流周期，单位 s。
@@ -512,21 +581,7 @@ static void Cur_UpdateObserver(float dt_s)
         s_prev_alpha_v = M0_Param.Ualpha;
         s_prev_beta_v = M0_Param.Ubeta;
 
-        /* 0x5C 请求后累计角差。建议恒速采集，此处按样本数结束，不判断是否匀速。 */
-        if (M0_Param.smo_cal_on != 0u)
-        {
-            float error_rad = SMO.theta_e - M0_Param.wt;
-            error_rad = foc_wrap_pi(error_rad);
-            M0_Param.smo_cal_sum += error_rad;
-            M0_Param.smo_cal_cnt++;
-            if (M0_Param.smo_cal_cnt >= SMO_BIAS_TICKS)   /* 按电流采样率累计 2 s */
-            {
-                M0_Param.smo_zero_off = M0_Param.smo_cal_sum / (float)M0_Param.smo_cal_cnt;
-                M0_Param.smo_cal_on   = 0u;
-                M0_Param.smo_cal_cnt  = 0u;
-                M0_Param.smo_cal_sum  = 0.0f;
-            }
-        }
+        if (M0_Param.smo_cal_on) { Cur_CollectBias(); }
     }
 }
 

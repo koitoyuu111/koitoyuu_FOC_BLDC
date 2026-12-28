@@ -3,6 +3,7 @@
  *
  * 函数索引
  *   smo_update_discrete()              更新电流模型离散系数
+ *   smo_reacq_window()                更新最近三次重捕获的独立有效期
  *   smo_sat()                          限制滑模校正幅度
  *   smo_wrap()                         将相位折回单个电周期
  *   smo_fast_atan()                    近似计算相位补偿用的反正切
@@ -33,7 +34,30 @@ static float   s_e_beta_p  = 0.0f;
 static float   s_cross_f   = 0.0f;
 
 static uint16_t s_stop_cnt = 0u;
-static uint16_t s_reacq_div = 0u;    /* 重捕获计数的衰减分频 */
+/* 每个事件独立计时。只需判定是否达到 3 次，按新到旧保留最近三个事件。 */
+static uint16_t s_reacq_left[3];
+
+/***********************************************************
+ * 函数名  smo_reacq_window()
+ * @brief  每拍更新过去 100 ms 的重捕获事件数，恰好到期的事件不再计入
+ * @param  event 为 1 时本拍发生了实际的 PLL 重定位。
+ ***********************************************************/
+static void smo_reacq_window(uint8_t event)
+{
+    uint8_t i;
+    for (i = 0u; i < 3u; ++i)
+    {
+        if (s_reacq_left[i]) { --s_reacq_left[i]; }
+    }
+    if (event)
+    {
+        s_reacq_left[2] = s_reacq_left[1];
+        s_reacq_left[1] = s_reacq_left[0];
+        s_reacq_left[0] = SMO_REACQ_WINDOW_N;
+    }
+    SMO.reacq_cnt = (uint16_t)((s_reacq_left[0] != 0u) + (s_reacq_left[1] != 0u) +
+                               (s_reacq_left[2] != 0u));
+}
 
 /* 缓存电流模型离散系数 F = exp(−Rs·Ts/Ls)、G = (1−F)/Rs。
  * 初始化、更新电机参数或采样周期变化时重算，常规采样拍复用缓存。 */
@@ -157,6 +181,7 @@ void SMO_Update(float u_alpha, float u_beta,
                 float Ts)
 {
     float ks, sac, sbc;
+    uint8_t reacquired = 0u;
     float cos_th, sin_th, err, omega_fb, compang;
 
     /* 1. 滑模增益 ks */
@@ -239,7 +264,7 @@ void SMO_Update(float u_alpha, float u_beta,
         SMO.pll_err = 0.0f;
         SMO.lock_quality = 0.0f;
         SMO.reacq_cnt = 0u;
-        s_reacq_div = 0u;
+        s_reacq_left[0] = s_reacq_left[1] = s_reacq_left[2] = 0u;
         s_sphi_f = 0.0f;
         s_e_alpha_p = s_e_beta_p = s_cross_f = 0.0f;
         return;
@@ -281,7 +306,7 @@ void SMO_Update(float u_alpha, float u_beta,
             SMO.theta_pll = th_e;
             s_sphi_f      = 0.0f;       /* 清零误差统计，下次重捕获需要重新累计。 */
 
-            if (SMO.reacq_cnt < 200u) { SMO.reacq_cnt++; }
+            reacquired = 1u;
 
             /* 用新相位和方向符号重算本拍误差 */
             cos_th = _mycos(th_e);
@@ -295,14 +320,8 @@ void SMO_Update(float u_alpha, float u_beta,
         SMO.lock_quality = 0.0f;       /* 低反电势时不沿用上一次的鉴相误差。 */
     }
 
-    {
-        if (++s_reacq_div >= SMO_REACQ_DECAY_N)
-        {
-            s_reacq_div = 0u;
-            if (SMO.reacq_cnt > 0u) { SMO.reacq_cnt--; }
-        }
-    }
 #endif
+    smo_reacq_window(reacquired);
 
 #if (SMO_PLL_ENORM_EN)
     /* 全速域反电势幅值归一化：使 PLL 带宽与阻尼比不随转速漂移，
@@ -387,7 +406,7 @@ void SMO_Reset(void)
     SMO.lock_quality = 0.0f;
     SMO.theta_comp = 0.0f;
     SMO.ks_used = 0.0f;
-    s_reacq_div = 0u;
+    s_reacq_left[0] = s_reacq_left[1] = s_reacq_left[2] = 0u;
 
     /* 清除上次方向，允许下一次以相反转向起步。 */
     s_e_alpha_p = 0.0f;

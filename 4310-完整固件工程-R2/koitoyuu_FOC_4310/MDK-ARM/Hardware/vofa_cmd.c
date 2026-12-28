@@ -73,6 +73,13 @@ static void Vofa_SetSensorlessTarget(float target_rpm)
 {
     uint32_t mask = __get_PRIMASK();
     __disable_irq();
+    /* 两种转速命令必须执行同一限制，拒绝时保留原目标，组 6 CH3 报 42。 */
+    if (!isfinite(target_rpm) || fabsf(target_rpm) > SL_TARGET_MAX_RPM)
+    {
+        VOFA_CalibResult = 42u;
+        __set_PRIMASK(mask);
+        return;
+    }
     M0_Param.if_target_rpm = target_rpm;
     if (M0_Param.cur_ang_src == CUR_ANG_SMO) { M0_Param.spd_target_rpm = target_rpm; }
     __set_PRIMASK(mask);
@@ -363,7 +370,7 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             }
             if (M0_Param.Mode == IF_Mode || M0_Param.Mode == SL_Speed_Mode)
             {
-                Vofa_SetSensorlessTarget(_myClamp(v, -1500.0f, 1500.0f));
+                Vofa_SetSensorlessTarget(v);
                 break;
             }
             /* 直接给转速，内部换算成电频率：  f_e = rpm × 极对数 / 60
@@ -397,9 +404,18 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             break;
 
         case CMD_SPD_EN:                            /* 0x32 力矩/速度外环切换 */
-            M0_Param.spd_en = (v >= 0.5f) ? 1u : 0u;
-            M0_Param.spd_integ = 0.0f;              /* 切换清速度积分 */
+        {
+            const uint8_t enabled = (uint8_t)(v >= 0.5f);
+            /* 切换子模式也要先失能，避免将速度环最后一拍电流当作手动力矩。
+             * 重复命令无副作用。无感、位置和后台试验均不能借此清掉积分。 */
+            if (M0_Param.Mode != Speed_Mode || M0_Param.cur_ang_src != CUR_ANG_ENC ||
+                M0_Param.spd_en == enabled || Calib_AutoBusy() || Cog_AutoBusy() ||
+                M0_Param.cog_cal || (v != 0.0f && v != 1.0f)) { break; }
+            Vofa_Stop(4u);
+            Moto_Current_Reset();
+            M0_Param.spd_en = enabled;
             break;
+        }
 
         case CMD_SPD_KP:                            /* 0x46 速度环 P：A/rpm */
             M0_Param.spd_kp = _myClamp(v, 0.0f, 1.0f);
@@ -627,6 +643,7 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             __disable_irq();
             if (enable != M0_Param.smo_en && M0_Param.cur_ang_src != CUR_ANG_SMO)
             {
+                if (M0_Param.smo_cal_on) { VOFA_CalibResult = 44u; }
                 M0_Param.smo_en = enable;
                 M0_Param.smo_cal_on = 0u;
                 SMO_Reset();
@@ -728,8 +745,7 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             break;
 
         case CMD_IF_RPM:                            /* 0x64 I/F 与无感共用机械转速 */
-            if (v > -1500.0f && v < 1500.0f &&
-                (M0_Param.Mode == IF_Mode || M0_Param.Mode == SL_Speed_Mode))
+            if (M0_Param.Mode == IF_Mode || M0_Param.Mode == SL_Speed_Mode)
             {
                 Vofa_SetSensorlessTarget(v);
             }
@@ -781,7 +797,7 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             break;
 
         case CMD_PLL_KI:                            /* 0x6B PLL 积分增益 Ki */
-            /* Ki 接受范围 100～30000。组 5 的 CH6 为 pll_err，CH9 为切换相位对齐量。 */
+            /* Ki 接受范围 100～30000。组 5 的 CH6 为控制阶段，CH9 为切换相位对齐量。 */
             if ((v >= 100.0f) && (v <= 30000.0f))
             {
                 g_smo_pll_ki = v;
@@ -801,20 +817,21 @@ void Vofa_CmdDispatch(uint8_t cmd_id, float v)
             break;
 
         case CMD_SMO_ZERO:                          /* 0x5C SMO 零偏校准触发 */
-            /* 仅用已标定的编码器电角作独立参考。强拖角与观测角均不能充当真值。 */
-            if (M0_Param.State == moto_Start && M0_Param.smo_en && M0_Param.calib_ok &&
-                M0_Param.cur_ang_src == CUR_ANG_ENC && Enc_IsHealthy() &&
-                (M0_Param.Mode == Current_Mode || M0_Param.Mode == Speed_Mode ||
-                 M0_Param.Mode == Position_Mode))
+        {
+            /* 触发和采样共用同一门槛，防止停机或换源后继续写偏置。 */
+            uint32_t mask = __get_PRIMASK();
+            __disable_irq();
+            if (Moto_BiasReady() && !Vofa_ProtoStopPending() && !M0_Param.smo_cal_on)
             {
-                uint32_t mask = __get_PRIMASK();
-                __disable_irq();
                 M0_Param.smo_cal_cnt = 0u;
                 M0_Param.smo_cal_sum = 0.0f;
-                M0_Param.smo_cal_on = (uint8_t)(M0_Param.State == moto_Start);
-                __set_PRIMASK(mask);
+                M0_Param.smo_cal_on = 1u;
+                VOFA_CalibResult = 43u;
             }
+            else if (!M0_Param.smo_cal_on) { VOFA_CalibResult = 44u; }
+            __set_PRIMASK(mask);
             break;
+        }
 
         case CMD_POS_KP:                            /* 0x59 位置环 P (rpm/rad) */
             M0_Param.pos_kp = _myClamp(v, 10.0f, 5000.0f);

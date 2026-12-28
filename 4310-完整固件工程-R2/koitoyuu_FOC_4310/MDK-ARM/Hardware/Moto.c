@@ -990,6 +990,7 @@ void Moto_Set_State(enum Moto_State x)
     {
         enum Moto_State previous = M0_Param.State;
         M0_Param.State = moto_Stop;
+        if (M0_Param.smo_cal_on) { VOFA_CalibResult = 44u; }
         M0_Param.smo_cal_on = 0u;
         M0_Param.sweep_tick = M0_Param.sweep_stable = 0;
         PWM_Set_CCR_A(0);
@@ -1042,6 +1043,7 @@ void Moto_Set_State(enum Moto_State x)
     {
         return;
     }
+    if (x == moto_Start) { Moto_SL_OnStart(); }
     g_stop_reason = 0u;
     Enc_MechFiltered_Reset();
     M0_Param.State = x;

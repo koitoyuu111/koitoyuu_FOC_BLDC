@@ -42,6 +42,7 @@ void Moto_Current_SetIqRef(float iq_a); /* 顶住 Iq 斜坡内部状态（无感
 /* 无感切入/切出（手动 0x67 和自动切换共用同一套动作） */
 uint8_t Moto_SL_Engage(void);
 void    Moto_SL_Reset(void);
+void    Moto_SL_OnStart(void);
 
 
 /**** 模块间接口（按功能拆分后，这几个函数被兄弟模块调用，外部不要直接用）****/
@@ -71,6 +72,8 @@ extern float g_sl_spd_ref;
 extern float g_sl_auto_dbg;
 
 /* 无感交接仅作用于 SMO 角度源，电流轴参考和历史量逐拍同步换基。 */
+uint8_t Moto_BiasReady(void);         /* 原始编码器与观测器均可用于零偏校准 */
+float Moto_SL_OpenTarget(void);       /* 反转期间场速先降至零 */
 void Moto_SL_Reference(float *id_a, float *iq_a);
 void Moto_Current_Rotate(float step_rad);
 uint8_t Moto_SL_Stage(void);

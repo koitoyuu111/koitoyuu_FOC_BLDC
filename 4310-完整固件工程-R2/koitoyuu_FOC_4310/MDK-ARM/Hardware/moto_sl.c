@@ -13,6 +13,11 @@
  *   Moto_SL_Reference()               将转子系参考转回实际换相坐标
  *   Moto_SL_Stage()                   编码组 13 的运行阶段
  *   Moto_SL_TorqueCurrent()           将实测电流投影到观测转子 q 轴
+ *   Sl_Fault() / Moto_SL_OnStart()   锁存与清除停机子码
+ *   Moto_SL_OpenTarget()             按交还阶段选择场速目标
+ *   Sl_BeginRelease()                保存实际电流给定并准备卸载
+ *   Sl_RestConfirmed()               检查本拍低速反馈
+ *   Sl_ExitTick()                    交还、减速、卸载及重新起步
  *   Sl_ReturnToIF()                  正常降速时按观测角与速度续接强拖
  *   Sl_WindowReady()                 统计一个完整确认窗口
  *   Sl_LossReason()                  识别反电势不足、测速偏差和频繁重捕获
@@ -29,11 +34,22 @@ static uint16_t s_valid_ticks;
 static uint16_t s_loss_ticks;
 typedef struct {
     uint16_t age, valid, low;       /* 进入时长、连续确认及非指令掉速计数，单位 ADC 拍 */
+    uint16_t down_ticks;            /* 零速或反向给定降至低速区后的等待拍数 */
     uint8_t active;
+    float dir;                      /* 切入时转向，独立于可能降至零的给定 */
     float offset_rad;               /* 初始观测角减强拖角，带符号 */
     float direct_a, excess_a;       /* 转子系初始 d 轴和超出速度积分预置的 q 轴参考 */
 } Sl_Handoff_t;
 static Sl_Handoff_t s_handoff;
+enum { SL_RETURN = 67, SL_BRAKE, SL_RELEASE, SL_WAIT };
+typedef struct {
+    uint16_t ticks, still;          /* 当前阶段时长、连续低速样本数，单位 ADC 拍 */
+    uint8_t phase;                  /* 0 为常规运行，其他值对应组 13 */
+    float dir, entry_rpm;           /* 原转向与交还瞬间机械转速 */
+    float id, iq, angle;            /* 过渡起点参考 A，累计坐标偏转 rad */
+} Sl_Exit_t;
+static Sl_Exit_t s_exit;
+static uint8_t s_fault_stage;
 static float    s_speed_error_rpm;
 float g_sl_auto_dbg = -1.0f;     /* 组 5 CH11，当前方向窗口满足率，−1 表示未统计。 */
 
@@ -57,6 +73,7 @@ void Moto_SL_Reset(void)
 {
     Sl_ClearWindow();
     s_handoff = (Sl_Handoff_t){0};
+    s_exit = (Sl_Exit_t){0};
     s_loss_ticks = 0u;
     s_speed_error_rpm = 0.0f;
     g_sl_align_off = 0.0f;
@@ -81,7 +98,7 @@ static uint8_t Sl_CanEngage(void)
 
     return (uint8_t)(M0_Param.State == moto_Start &&
         (M0_Param.Mode == IF_Mode || M0_Param.Mode == SL_Speed_Mode) &&
-        M0_Param.cur_ang_src == CUR_ANG_OL && M0_Param.ol_stage != OL_ALIGN &&
+        !s_exit.phase && M0_Param.cur_ang_src == CUR_ANG_OL && M0_Param.ol_stage != OL_ALIGN &&
         M0_Param.smo_en && !M0_Param.smo_cal_on &&
         isfinite(rpm) && isfinite(target_rpm) && isfinite(open_rad_s) &&
         isfinite(SMO.E_mag) && isfinite(SMO.theta_e) && isfinite(SMO.omega_e) &&
@@ -120,6 +137,7 @@ uint8_t Moto_SL_Engage(void)
     hold_a = _myClamp(cs * M0_Param.Iq - sn * M0_Param.Id, -hold_a, hold_a);
     rotor_q_a = cs * M0_Param.iq_applied_ref - sn * g_sl_id_ref_a;
     s_handoff.active = 1u;
+    s_handoff.dir = SMO.n_rpm > 0.0f ? 1.0f : -1.0f;
     s_handoff.offset_rad = g_sl_align_off;
     s_handoff.direct_a = cs * g_sl_id_ref_a + sn * M0_Param.iq_applied_ref;
     s_handoff.excess_a = _myClamp(rotor_q_a, -limit_a, limit_a) - hold_a;
@@ -207,12 +225,14 @@ static uint8_t Sl_Advance(uint8_t good)
 /***********************************************************
  * 函数名  Moto_SL_Stage()
  * @brief  组 13 区分静止、强拖、矢量交接和已确认闭环
- * @return 60 非运行，61 对齐，62 变速，63 恒频，64 交接，65 闭环，66 反馈保护。
+ * @return 60 非运行，61 对齐，62 变速，63 恒频，64 交接，65 闭环，66 通用反馈保护。
+ *         67～70 正常交还和换向，71～76 为本次运行锁存的保护子码。
  ***********************************************************/
 uint8_t Moto_SL_Stage(void)
 {
     if (M0_Param.Mode != IF_Mode && M0_Param.Mode != SL_Speed_Mode) { return 60u; }
-    if (M0_Param.State != moto_Start) { return g_stop_reason == 8u ? 66u : 60u; }
+    if (M0_Param.State != moto_Start) { return g_stop_reason == 8u ? (s_fault_stage ? s_fault_stage : 66u) : 60u; }
+    if (s_exit.phase) { return s_exit.phase; }
     if (M0_Param.cur_ang_src == CUR_ANG_SMO) { return s_handoff.active ? 64u : 65u; }
     if (M0_Param.ol_stage == OL_ALIGN) { return 61u; }
     return fabsf(M0_Param.ol_w - M0_Param.if_target_rpm * (_2PI / 60.0f) * M0_Param.Pole)
@@ -232,19 +252,161 @@ float Moto_SL_TorqueCurrent(void)
 }
 
 /***********************************************************
+ * 函数名  Sl_Fault()
+ * @brief  先记录组 13 停机子码和组 6 结果，再走统一失能路径
+ * @note   停机复位会清控制状态。子码留到下一次成功使能。
+ ***********************************************************/
+static void Sl_Fault(uint8_t stage, uint8_t result)
+{
+    s_fault_stage = stage;
+    VOFA_CalibResult = result;
+    Moto_StopInvalidFeedback();
+}
+
+/* 函数名  Moto_SL_OnStart()    功能  新一轮运行开始，清除上轮停机子码 */
+void Moto_SL_OnStart(void)
+{
+    s_fault_stage = 0u;
+}
+
+/***********************************************************
+ * 函数名  Moto_SL_OpenTarget()
+ * @brief  返回本拍强拖场速目标，单位机械 rpm，不改写用户最终目标
+ * @note   交还时先保持交接点场速。换向先减至零，禁止提前反向施加电流。
+ ***********************************************************/
+float Moto_SL_OpenTarget(void)
+{
+    if (s_exit.phase == SL_RETURN) { return s_exit.entry_rpm; }
+    return s_exit.phase ? 0.0f : M0_Param.if_target_rpm;
+}
+
+/* 函数名  Sl_BeginRelease()    功能  记住上一拍实际给定，逐拍卸载两轴电流 */
+static void Sl_BeginRelease(void)
+{
+    s_exit.phase = SL_RELEASE;
+    s_exit.ticks = 0u;
+    s_exit.id = g_sl_id_ref_a;
+    s_exit.iq = M0_Param.iq_applied_ref;
+}
+
+/***********************************************************
  * 函数名  Sl_ReturnToIF()
- * @brief  正常降速时由最近一次实际换相角继续积分
- * 输出    保留用户的有符号目标，包括零速。跳过静止对齐，不重复推进角度。
+ * @brief  用上一拍实际换相角和参考电流续接 I/F
+ * @note   零速请求直接卸载，避免为停转重新建立强拖电流。
  ***********************************************************/
 static void Sl_ReturnToIF(void)
 {
+    Moto_SL_Reset();
     M0_Param.ol_theta = M0_Param.wt;
     M0_Param.ol_w = SMO.n_rpm * (_2PI / 60.0f) * M0_Param.Pole;
     M0_Param.ol_stage = OL_RUN;
     M0_Param.cur_ang_src = CUR_ANG_OL;
     M0_Param.spd_target_rpm = 0.0f;
-    Moto_SL_Reset();
+    s_exit.entry_rpm = SMO.n_rpm;
+    s_exit.dir = SMO.n_rpm > 0.0f ? 1.0f : -1.0f;
+    s_exit.id = g_sl_id_ref_a;
+    s_exit.iq = M0_Param.iq_applied_ref;
+    s_exit.phase = SL_RETURN;
+    if (M0_Param.if_target_rpm == 0.0f) { Sl_BeginRelease(); }
     VOFA_CalibResult = 39u;
+}
+
+/***********************************************************
+ * 函数名  Sl_RestConfirmed()
+ * @brief  判断本拍能否计入低速确认窗
+ * @note   装有编码器时拒绝失效和外推帧。禁用编码器时仅能以低反电势近似判断。
+ ***********************************************************/
+static uint8_t Sl_RestConfirmed(void)
+{
+    if (g_enc.en)
+    {
+        return (uint8_t)(Enc_IsHealthy() && !g_enc.missed && fabsf(g_enc.rpm) <= 5.0f);
+    }
+    return (uint8_t)(M0_Param.smo_en && SMO.E_mag >= 0.0f && SMO.E_mag < 0.30f);
+}
+
+/***********************************************************
+ * 函数名  Sl_ExitTick()
+ * @brief  执行交还、原方向减速、卸载和静止确认，覆盖纯 I/F 与闭环退出两条路径
+ * @return 1 表示本拍已执行控制或停机，0 允许调用方继续常规 I/F 调度。
+ ***********************************************************/
+static uint8_t Sl_ExitTick(void)
+{
+    const float target = M0_Param.if_target_rpm;
+    if (!s_exit.phase)
+    {
+        if (M0_Param.ol_stage == OL_ALIGN || M0_Param.ol_w == 0.0f ||
+            target * M0_Param.ol_w > 0.0f) { return 0u; }
+        Sl_ClearWindow();
+        s_exit.dir = M0_Param.ol_w > 0.0f ? 1.0f : -1.0f;
+        s_exit.phase = SL_BRAKE;
+    }
+    if (target == 0.0f && (s_exit.phase == SL_RETURN || s_exit.phase == SL_BRAKE))
+    {
+        Sl_BeginRelease();
+    }
+    M0_Param.n_cmd_rpm = target;
+    if (s_exit.phase == SL_RETURN)
+    {
+        /* 原 q 轴转矩坐标逐渐过渡到强拖坐标。正转时强拖 q 轴对准转子 d 轴，
+         * 反转时取相反偏移。电流历史与 PI 积分同步旋转，首尾角速度增量为零。 */
+        const float x = (float)++s_exit.ticks / (float)SL_RETURN_N;
+        const float blend = x * x * (3.0f - 2.0f * x);
+        const float angle = -s_exit.dir * (0.25f * _2PI) * blend;
+        const float step = angle - s_exit.angle;
+        s_exit.angle = angle;
+        Moto_Current_Rotate(step);
+        M0_Param.ol_theta += step;
+        M0_Param.Id_tgt = s_exit.id * (1.0f - blend);
+        M0_Param.Iq_tgt = s_exit.iq * (1.0f - blend) + blend * s_exit.dir * M0_Param.if_iq;
+        Moto_Current_Loop();
+        if (M0_Param.State == moto_Start && s_exit.ticks >= SL_RETURN_N)
+        {
+            if (target * s_exit.dir > 0.0f) { s_exit = (Sl_Exit_t){0}; }
+            else { s_exit.phase = SL_BRAKE; }
+        }
+        return 1u;
+    }
+    if (s_exit.phase == SL_BRAKE && M0_Param.ol_w == 0.0f) { Sl_BeginRelease(); }
+    if (s_exit.phase == SL_BRAKE)
+    {
+        M0_Param.Id_tgt = 0.0f;
+        M0_Param.Iq_tgt = s_exit.dir * M0_Param.if_iq;
+    }
+    else if (s_exit.phase == SL_RELEASE)
+    {
+        const float left = 1.0f - (float)++s_exit.ticks / (float)SL_RELEASE_N;
+        M0_Param.Id_tgt = s_exit.id * left;
+        M0_Param.Iq_tgt = s_exit.iq * left;
+        if (s_exit.ticks >= SL_RELEASE_N)
+        {
+            s_exit.phase = SL_WAIT;
+            s_exit.ticks = s_exit.still = 0u;
+        }
+    }
+    else
+    {
+        M0_Param.Id_tgt = M0_Param.Iq_tgt = 0.0f;
+        if (Sl_RestConfirmed()) { ++s_exit.still; } else { s_exit.still = 0u; }
+        if (s_exit.still >= SL_REST_N)
+        {
+            M0_Param.ol_w = 0.0f;
+            Moto_SL_Reset();
+            if (target != 0.0f && !Vofa_ProtoStopPending())
+            {
+                Moto_OpenLoop_Reset();
+                Moto_Current_Reset();
+                SMO_Reset();
+            }
+        }
+        else if (++s_exit.ticks >= SL_REST_TIMEOUT_N)
+        {
+            Sl_Fault(76u, 46u);
+            return 1u;
+        }
+    }
+    Moto_Current_Loop();
+    return 1u;
 }
 
 /***********************************************************
@@ -259,7 +421,7 @@ static uint8_t Sl_WindowReady(uint8_t closing, uint8_t valid)
     const uint16_t pct = closing ? SL_AUTO_UP_PCT : SL_AUTO_DN_PCT;
     uint8_t ready;
 
-    if (!M0_Param.sl_auto_en || !M0_Param.smo_en || M0_Param.ol_stage == OL_ALIGN)
+    if ((closing && !M0_Param.sl_auto_en) || !M0_Param.smo_en || M0_Param.ol_stage == OL_ALIGN)
     {
         Sl_ClearWindow();
         return 0u;
@@ -307,7 +469,9 @@ static uint8_t Sl_LossReason(void)
  ***********************************************************/
 static void Sl_RunSpeedPI(void)
 {
-    const float target_rpm = M0_Param.spd_target_rpm;
+    /* 反向指令先按原斜率降至零，低速区由退出状态机接续。 */
+    const float target_rpm = M0_Param.spd_target_rpm * s_handoff.dir < 0.0f ?
+                             0.0f : M0_Param.spd_target_rpm;
     if (++g_spd_div < SPD_LOOP_DIV)
     {
         Moto_Current_Loop();
@@ -335,6 +499,7 @@ void Moto_SL_Speed_Loop(void)
     uint8_t reason;
     if (M0_Param.cur_ang_src == CUR_ANG_OL)
     {
+        if (Sl_ExitTick()) { return; }
         const uint8_t valid = (uint8_t)(fabsf(SMO.n_rpm) >= SL_AUTO_UP_RPM &&
             SMO.E_mag >= SL_AUTO_UP_E && Sl_CanEngage());
         if (Sl_WindowReady(1u, valid) && Moto_SL_Engage())
@@ -348,19 +513,20 @@ void Moto_SL_Speed_Loop(void)
 
     if (M0_Param.cur_ang_src != CUR_ANG_SMO || !M0_Param.smo_en ||
         !isfinite(SMO.E_mag) || !isfinite(SMO.n_rpm) || !isfinite(SMO.omega_e) ||
-        !isfinite(SMO.theta_e) || !isfinite(M0_Param.spd_target_rpm))
+        !isfinite(SMO.theta_e) || !isfinite(SMO.lock_quality) || !isfinite(M0_Param.spd_target_rpm))
     {
-        Moto_StopInvalidFeedback();
+        Sl_Fault(66u, 47u);
         return;
     }
 
     reason = Sl_LossReason();
+    /* 三次事件本身已有 100 ms 滚动窗，不能再要求连续维持 100 ms。 */
+    if (reason & 4u) { Sl_Fault(71u, 36u); return; }
     if (reason)
     {
         if (++s_loss_ticks >= SL_LOST_N)
         {
-            VOFA_CalibResult = (uint8_t)(32u + reason);
-            Moto_StopInvalidFeedback();
+            Sl_Fault((reason & 1u) ? 72u : 73u, (uint8_t)(32u + reason));
             return;
         }
     }
@@ -372,27 +538,35 @@ void Moto_SL_Speed_Loop(void)
     /* 只有主动降速或换向才允许自动回拖。高目标下持续低速或反向按异常停机，
      * 不反复注入 I/F 电流。低反电势和重捕获保护始终在前面独立计时。 */
     const uint8_t down = (uint8_t)(fabsf(M0_Param.spd_target_rpm) <= SL_AUTO_DN_RPM ||
-        M0_Param.spd_target_rpm * g_sl_spd_ref < 0.0f);
+        M0_Param.spd_target_rpm * s_handoff.dir < 0.0f);
     if (!down && SMO.n_rpm * (M0_Param.spd_target_rpm > 0.0f ? 1.0f : -1.0f) <= SL_AUTO_DN_RPM)
     {
         if (++s_handoff.low >= SL_AUTO_DN_N)
         {
-            VOFA_CalibResult = 40u;
-            Moto_StopInvalidFeedback();
+            Sl_Fault(74u, 40u);
             return;
         }
     }
     else { s_handoff.low = 0u; }
-    if (Sl_WindowReady(0u, (uint8_t)(down && !reason && fabsf(SMO.n_rpm) <= SL_AUTO_DN_RPM)))
+    /* 给定已经降至低速区，但观测迟迟不能交还时，禁止无限等待或直接反拖。 */
+    if (M0_Param.spd_target_rpm * s_handoff.dir <= 0.0f && fabsf(g_sl_spd_ref) <= SL_AUTO_DN_RPM)
+    {
+        if (++s_handoff.down_ticks >= SL_REST_TIMEOUT_N) { Sl_Fault(75u, 41u); return; }
+    }
+    else { s_handoff.down_ticks = 0u; }
+    /* 手动接管也必须经低速交还才能换向。禁止用失锁样本启动强拖。 */
+    if (Sl_WindowReady(0u, (uint8_t)(down && !reason && !SMO.reacq_cnt &&
+        SMO.lock_quality >= 0.0f && SMO.lock_quality < SMO_REACQ_SIN_TH &&
+        SMO.n_rpm * s_handoff.dir > 0.0f && fabsf(SMO.n_rpm) <= SL_AUTO_DN_RPM)) &&
+        (!s_handoff.active || s_handoff.age + 1u >= SL_BLEND_N))
     {
         Sl_ReturnToIF();
-        Moto_IF_Loop();
+        (void)Sl_ExitTick();
         return;
     }
     if (!Sl_Advance((uint8_t)!reason))
     {
-        VOFA_CalibResult = 41u;
-        Moto_StopInvalidFeedback();
+        Sl_Fault(75u, 41u);
         return;
     }
     Sl_RunSpeedPI();

@@ -12,7 +12,10 @@ static struct { uint32_t JDR1; } adc;
 void Moto_SL_Reference(float *d, float *q) { (void)d; (void)q; }
 
 struct Moto_Param M0_Param;
-volatile uint8_t g_stop_reason;
+volatile uint8_t g_stop_reason, VOFA_CalibResult;
+float Moto_SL_OpenTarget(void) { return M0_Param.if_target_rpm; }
+float _my_sinf(float x) { return sinf(x); }
+float _my_cosf(float x) { return cosf(x); }
 Enc_Data_t g_enc;
 SMO_t SMO;
 float g_sl_align_off;

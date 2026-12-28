@@ -1,12 +1,15 @@
 /*============================================================================
  * 文件    Moto_Identify.c    相电阻、相电感与编码器对齐
  * 入口    Moto_Identify_Step()
- * 由 0x5D 启动。辨识运行时施加电压，参数在各阶段更新到 RAM。
- * 成功不自动写入 Flash。失败或中止不能推断此前阶段的参数已回滚。
+ * 由 0x5D 启动。辨识运行时施加电压，所有阶段通过后才更新 RAM。
+ * 成功不自动写入 Flash。失败或中止保留旧参数。
  *
  * 函数索引
  *   Moto_Identify_Start()            进入辨识模式并初始化工作点和计数器
  *   Moto_Identify_Step()             推进电阻、电感、编码器对齐及结束阶段
+ *   Idn_CodeDelta()                  求过零点的有符号码差
+ *   Idn_CheckPosition()              检查稳定区间和两轮定位的一致性
+ *   Idn_Commit()                     整轮通过后提交模型和编码器标定
  *   idn_fail()                       结束异常辨识并撤销输出
  *   Moto_Identify_Abort()            由外部请求取消辨识
  *   Moto_Identify_TakeSaveFlag()     读取并清除辨识保存请求
@@ -46,6 +49,8 @@ static float    rs      = 0.0f, ls = 0.0f;
 static float    i_ref   = 0.0f;     /* Ls 段 95% 判据基准（上一轮实测稳态，首轮用 cavg[1]）*/
 static uint8_t  t95_ok  = 0u;      /* 本轮 t95 是否有效 */
 static uint32_t enc90   = 0u;      /* 保存 90° 电角定位时的编码器单圈计数，需容纳 21 位。 */
+static uint32_t s_first_zero, s_anchor;
+static int32_t s_delta_sum, s_first_delta;
 static volatile uint8_t idn_save_pending = 0u;   /* 预留保存请求，当前辨识结束保持为 0。 */
 
 /***********************************************************
@@ -75,6 +80,92 @@ volatile float IDN_dbg_i2    = 0.0f;
 volatile float IDN_dbg_st    = 0.0f;
 volatile float IDN_dbg_iref  = 0.0f;
 volatile float IDN_dbg_lscnt = 0.0f;
+
+/***********************************************************
+ * 函数名  Idn_CodeDelta()
+ * @brief  计算单圈码差，跨零取最短方向
+ ***********************************************************/
+static int32_t Idn_CodeDelta(uint32_t now, uint32_t before)
+{
+    int32_t delta = (int32_t)now - (int32_t)before;
+    if (delta > ENC_HALF_I) { delta -= ENC_RES_I; }
+    if (delta < -ENC_HALF_I) { delta += ENC_RES_I; }
+    return delta;
+}
+
+/***********************************************************
+ * 函数名  Idn_Commit()
+ * @brief  仅在全部校验通过后同拍更新电机模型、电流系数与角度标定
+ * @param  zero 为两轮定位的平均零点原码，dir 为经确认的编码器方向。
+ * @return 0 表示原参数异常、停止请求或方向锁冲突，未改任何运行参数。
+ ***********************************************************/
+static uint8_t Idn_Commit(uint32_t zero, float dir)
+{
+    float kp, ki, offset;
+    if (!(M0_Param.Rs > 0.1f && M0_Param.Ls > 1e-5f) ||
+        (g_enc_dir_lock && M0_Param.enc_dir != dir)) { return 0u; }
+    kp = M0_Param.cur_kp * (ls / M0_Param.Ls);
+    ki = M0_Param.cur_ki * (rs / M0_Param.Rs);
+    offset = foc_wrap_2pi(-dir * (float)zero * (_2PI / ENC_RES_F) * M0_Param.Pole);
+    if (!isfinite(offset) || !isfinite(kp) || !isfinite(ki) ||
+        kp < 0.0f || kp > 200.0f || ki < 0.0f || ki > 50.0f ||
+        !isfinite(rs) || !isfinite(ls) || Vofa_ProtoStopPending()) { return 0u; }
+    M0_Param.Rs = rs;
+    M0_Param.Ls = ls;
+    M0_Param.cur_kp = kp;
+    M0_Param.cur_ki = ki;
+    SMO_SetParams(rs, ls);
+    M0_Param.enc_dir = dir;
+    M0_Param.theta_off = offset;
+    M0_Param.calib_ok = 1u;
+    return 1u;
+}
+
+/***********************************************************
+ * 函数名  Idn_CheckPosition()
+ * @brief  每轮依次沿 q、d 轴定位，检查两轮 90° 电角位移和重复性
+ * @return 0 继续，1 成功，负值拒绝。保持 100 ms 后检查最后 20 ms 的原码。
+ * @note   以理论四分之一电周期为基准。稳态抖动不超过 3%，位移误差不超过
+ *         25%，两轮零点和位移差不超过 10%。采样每拍常数开销，不接受外推。
+ ***********************************************************/
+static int Idn_CheckPosition(void)
+{
+    const uint32_t hold = MOTO_TICKS_MS(MOTO_CURRENT_HZ, 100u);
+    const uint32_t samples = MOTO_TICKS_MS(MOTO_CURRENT_HZ, 20u);
+    const float expected = ENC_RES_F / (4.0f * M0_Param.Pole);
+    float *axis = (cflag & 1u) ? &ud : &uq;
+    uint32_t code;
+    int32_t delta;
+    if (g_enc.missed || !isfinite(expected) || expected <= 0.0f) { return -1; }
+    if (*axis < vset[1])
+    {
+        *axis = fminf(vset[1], *axis + IDN_UD_STEP);
+        return 0;
+    }
+    if (++waitTim <= hold - samples) { return 0; }
+    if (waitTim == hold - samples + 1u) { s_anchor = g_enc.raw; s_delta_sum = 0; }
+    delta = Idn_CodeDelta(g_enc.raw, s_anchor);
+    if (fabsf((float)delta) > expected * 0.03f) { return -1; }
+    s_delta_sum += delta;
+    if (waitTim < hold) { return 0; }
+    code = (s_anchor + (uint32_t)(s_delta_sum / (int32_t)samples)) & (ENC_RES - 1u);
+    *axis = 0.0f;
+    waitTim = 0u;
+    if (!(cflag & 1u)) { enc90 = code; ++cflag; return 0; }
+    delta = Idn_CodeDelta(code, enc90);
+    if (fabsf(fabsf((float)delta) - expected) > 0.25f * expected) { return -1; }
+    if (cflag == 1u)
+    {
+        s_first_delta = delta;
+        s_first_zero = code;
+        ++cflag;
+        return 0;
+    }
+    if (fabsf((float)(delta - s_first_delta)) > 0.10f * expected ||
+        fabsf((float)Idn_CodeDelta(code, s_first_zero)) > 0.10f * expected) { return -1; }
+    code = (s_first_zero + (uint32_t)(Idn_CodeDelta(code, s_first_zero) / 2)) & (ENC_RES - 1u);
+    return Idn_Commit(code, delta < 0 ? 1.0f : -1.0f) ? 1 : -1;
+}
 
 /***********************************************************
  * 函数名  idn_fail()
@@ -142,7 +233,7 @@ void Moto_Identify_Abort(void)
 /***********************************************************
  * 函数名  Moto_Identify_Step()
  * @brief  推进电阻、电感、编码器对齐及结束阶段
- * 输出    依次更新 Rs、Ls、相关增益与观测器模型、方向和电角零点。
+ * 输出    依次辨识 Rs、Ls、相关增益与观测器模型、方向和电角零点。
  * @note   第一拍检查母线。运行中监测超时、反馈和 αβ 电流幅值。
  ***********************************************************/
 void Moto_Identify_Step(void)
@@ -160,7 +251,7 @@ void Moto_Identify_Step(void)
     /* 测 Rs、Ls 时用编码器电角度投影到 d 轴，依赖已有方向和零点。
      * 编码器对齐时固定 wt = 0，分别沿 q、d 轴施加电压。 */
     Enc_Update();
-    if (!Enc_IsHealthy())
+    if (!Enc_IsHealthy() || g_enc.missed)
     {
         idn_fail();
         g_stop_reason = 8u;
@@ -171,7 +262,8 @@ void Moto_Identify_Step(void)
     id_raw = M0_Param.Id;            /* 阈值判据使用未滤波的 d 轴采样值。 */
 
     /* αβ 电流矢量幅值超过 0.45 A 时终止辨识，比较平方以省去开方。 */
-    if (((M0_Param.Ialpha * M0_Param.Ialpha) + (M0_Param.Ibeta * M0_Param.Ibeta)) > (0.45f * 0.45f))
+    if (!isfinite(id_raw) || !isfinite(M0_Param.Ialpha) || !isfinite(M0_Param.Ibeta) ||
+        ((M0_Param.Ialpha * M0_Param.Ialpha) + (M0_Param.Ibeta * M0_Param.Ibeta)) > (0.45f * 0.45f))
     {
         idn_fail();
         return;
@@ -242,20 +334,15 @@ void Moto_Identify_Step(void)
             if (di < 0.03f || cavg[0] < 0.05f) { idn_fail(); return; }
             /* 等幅值 Clarke/Park 下稳态本身满足 Ud = Rs * Id，无需再除 1.5 */
             rs = (vset[1] - vset[0]) / di;
-            if (rs < 0.2f || rs > 50.0f) { idn_fail(); return; }
-            /* 按新旧电阻比调整电流积分增益，保持原带宽设定。 */
-            if (M0_Param.Rs > 0.1f)
-            {
-                M0_Param.cur_ki *= (rs / M0_Param.Rs);
-            }
-            M0_Param.Rs = rs;
+            if (!(rs >= 0.2f && rs < 50.0f)) { idn_fail(); return; }
+            /* 仅暂存 rs 供下一阶段使用，失败或中止无需回滚控制器。 */
             ud = 0.0f; uq = 0.0f;
             flag = 0u; waitTim = 0u; lssum = 0.0f; lscnt = 0u;
             st = IDN_IND;
         }
         break;
 
-    /* ② 电感辨识。按一阶响应 t95 ≈ 3L/R 估算 L，时间步长按 50 µs 计算。 */
+    /* ② 电感辨识。按一阶响应 t95 ≈ 3L/R 估算 L，按采样周期计时。 */
     case IDN_IND:
         if (flag == 0u)                       /* 等电流归零 */
         {
@@ -273,7 +360,7 @@ void Moto_Identify_Step(void)
             waitTim++;
             if (id_raw >= i_ref * 0.95f)      /* 原始值判据，基准是上一轮实测稳态 */
             {
-                lssum += rs * 0.334f * 0.00005f * (float)waitTim;
+                lssum += rs * 0.334f * (1.0f / Cur_Loop_Fre) * (float)waitTim;
                 t95_ok = 1u;
                 flag = 2u;                    /* 保持阶跃继续，测本轮稳态 */
             }
@@ -301,68 +388,21 @@ void Moto_Identify_Step(void)
         if (flag == 3u)                       /* 求平均 */
         {
             ls = lssum * (1.0f / (float)IDN_LS_REP);
-            if (ls < 1e-4f || ls > 0.1f) { idn_fail(); return; }
-            /* 按电感比更新比例增益，并同步观测器模型。 */
-            if (M0_Param.Ls > 1e-5f)
-            {
-                M0_Param.cur_kp *= (ls / M0_Param.Ls);
-            }
-            M0_Param.Ls = ls;
-            SMO_SetParams(M0_Param.Rs, M0_Param.Ls);
+            if (!(ls > 1e-4f && ls < 0.1f)) { idn_fail(); return; }
             ud = 0.0f; uq = 0.0f;
             cflag = 0u; waitTim = 0u;
             st = IDN_ENC;
         }
         break;
 
-    /* ③ 编码器对齐。用两次定位的最短有符号码差判断方向。 */
+    /* ③ 编码器对齐。两轮均通过后才提交 RAM，不写 Flash。 */
     case IDN_ENC:
-        if (cflag == 0u)                      /* 90° 定位 */
-        {
-            ud = 0.0f;
-            uq += IDN_UD_STEP;
-            if (uq >= vset[1])
-            {
-                uq = 0.0f;
-                enc90 = g_enc.raw;
-                cflag = 1u;
-            }
-        }
-        if (cflag == 1u)                      /* 0° 定位 */
-        {
-            uq = 0.0f;
-            ud += IDN_UD_STEP;
-            if (ud >= vset[1])
-            {
-                int32_t d;
-                float mech, th;
-
-                ud = 0.0f;
-                /* 从 90° 到 0° 电角，若 e0 − e90 回绕后为负，取 enc_dir = +1，反之取 −1。 */
-                d = (int32_t)g_enc.raw - (int32_t)enc90;
-                if (d >  ENC_HALF_I) { d -= ENC_RES_I; }
-                if (d < -ENC_HALF_I) { d += ENC_RES_I; }
-                if (d == 0) { idn_fail(); return; }   /* 两次定位读数相同 → 编码器异常 */
-                M0_Param.enc_dir = (d < 0) ? 1.0f : -1.0f;
-
-                /* 0° 定位时，令 enc_dir × raw / ENC_RES_F × 2π × 极对数 + theta_off 对 2π 取模后为零。 */
-                mech = ((float)g_enc.raw / ENC_RES_F) * _2PI;
-                mech *= M0_Param.enc_dir;
-                if (mech < 0.0f) { mech += _2PI; }
-                th = mech * M0_Param.Pole;
-                th = th - _2PI * (float)((uint32_t)(th * 0.15915494f));
-                if (th >= _2PI) { th -= _2PI; }
-                if (th <  0.0f) { th += _2PI; }
-                M0_Param.theta_off = (th > 0.0f) ? (_2PI - th) : 0.0f;
-
-                M0_Param.calib_ok = 1u;
-                /* 成功后保留 RAM 结果，需单独请求保存。 */
-                idn_save_pending = 0u;
-
-                st = IDN_DONE;
-            }
-        }
+    {
+        const int result = Idn_CheckPosition();
+        if (result < 0) { idn_fail(); return; }
+        if (result > 0) { st = IDN_DONE; }
         break;
+    }
 
     case IDN_DONE:
     case IDN_FAIL:
@@ -386,6 +426,15 @@ void Moto_Identify_Step(void)
     IDN_dbg_iref  = i_ref;
     IDN_dbg_lscnt = (float)lscnt;
 
+    if (st == IDN_DONE)
+    {
+        /* 与提交同拍撤销输出。下一拍不再检查已结束的辨识，避免把成功改报失败。 */
+        M0_Param.Ud = M0_Param.Uq = 0.0f;
+        M0_Param.spd_target_rpm = 0.0f;
+        Moto_Set_Mode(IDLE_Mode);
+        VOFA_CalibResult = 11u;
+        return;
+    }
     if (M0_Param.State != moto_Start) { return; }
     /* 输出：wt=0 时 InvPark: Ualpha=Ud, Ubeta=Uq ---- */
     M0_Param.Id_tgt = 0.0f;
@@ -394,7 +443,5 @@ void Moto_Identify_Step(void)
     M0_Param.Uq = uq;
     Moto_upDate(&M0_Param);
 
-    if (st == IDN_DONE)      { VOFA_CalibResult = 11u; }
-    else if (st == IDN_FAIL) { VOFA_CalibResult = 13u; }
-    else                     { VOFA_CalibResult = 10u; }
+    VOFA_CalibResult = 10u;
 }

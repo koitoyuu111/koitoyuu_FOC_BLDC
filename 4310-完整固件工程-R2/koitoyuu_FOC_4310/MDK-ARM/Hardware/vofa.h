@@ -2,7 +2,7 @@
 #define __VOFA_H_
 
 /* 统一调参、编码器、位置诊断与交付版本，独立于 Flash 记录格式。 */
-#define KOITOYUU_APP_VERSION 30900u
+#define KOITOYUU_APP_VERSION 30901u
 
 /* vofa.h  命令号、运行状态与收发入口。
  * VOFA_Init 注册端口，采样中断通过 VOFA_NeedFrame 判断是否组帧，主循环 VOFA_Poll 处理命令和发送。 */
@@ -69,7 +69,7 @@ enum VOFA_CmdId
 
     CMD_ENC_EN          = 0x30,     /* 编码器使能 >=0.5 开 */
     CMD_VOFA_GRP        = 0x31,     /* 显示组 0=VF 1=IF 2=电流 3=速度 4=位置 5=无感 6=校准 7=齿槽 8=参数辨识 9=齿槽对照 10=编码器诊断 11=位置诊断 12=MIT阻抗 */
-    CMD_SPD_EN          = 0x32,     /* 速度外环开关 */
+    CMD_SPD_EN          = 0x32,     /* 有感速度外环开关，改变状态时停机 */
     CMD_ENC_WIN         = 0x33,     /* 转速低通截止 Hz */
     CMD_ANG_KP          = 0x34,     /* 角度环 P: rpm/rad */
     CMD_ANG_TH          = 0x35,     /* 角度环启用阈值 rpm */
@@ -105,7 +105,7 @@ enum VOFA_CmdId
     CMD_CLEAR_FAULT     = 0x61,     /* 仅停机且参数为 1 时清驱动故障 */
     CMD_DIAG_QUERY      = 0x62,     /* 只读详细启动/驱动/复位诊断（不切组、不解急停） */
     CMD_IF_START        = 0x63,     /* I/F 强拖启动 */
-    CMD_IF_RPM          = 0x64,     /* I/F 目标转速 rpm */
+    CMD_IF_RPM          = 0x64,     /* I/F 与无感目标 ±600 rpm，越界拒绝 */
     CMD_IF_STOP         = 0x65,     /* I/F 退出 */
     CMD_SL_SPEED        = 0x66,     /* 无感速度环 */
     CMD_SL_CLOSE        = 0x67,     /* 切 SMO 闭环 */
