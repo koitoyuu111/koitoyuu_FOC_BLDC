@@ -371,6 +371,11 @@ static void test_sensorless(void)
 }
 int main(void)
 {
+    for(int i=-4096;i<=4096;++i){
+        const float r=(float)i*(_2PI/4096.f);
+        assert(fabsf(_my_sinf(r)-sinf(r))<.000006f);
+        assert(fabsf(_my_cosf(r)-cosf(r))<.000006f);
+    }
     assert(!isfinite(_my_sinf(INFINITY)) && !isfinite(_my_cosf(NAN)));
     assert(isfinite(_my_sinf(1.0e30f)));
     for (int i = -4096; i <= 4096; ++i) {
